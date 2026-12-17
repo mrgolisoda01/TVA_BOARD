@@ -1,0 +1,181 @@
+/* Mail automation: schedules (Indian Standard Time) checked every 30 seconds by the server itself.
+   Each email carries the "Who visited what" table, the outlets each employee visited, and an Excel copy.
+   Sending needs a mail account: GMAIL_USER + GMAIL_APP_PASSWORD, or SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS. */
+'use strict';
+
+const nodemailer = require('nodemailer');
+const store = require('./db');
+const { db, json, now } = store;
+const { XLSX, P, M, T } = require('./core');
+const { HttpError } = require('./auth');
+
+const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+const GRACE_MIN = 30; // a schedule still goes out if the server was busy or asleep for up to this long after its time
+
+function transportConfig() {
+  const e = process.env;
+  if (e.SMTP_TEST === 'json') return { account: 'test@example.com', options: { jsonTransport: true } };
+  if (e.GMAIL_USER && e.GMAIL_APP_PASSWORD) return { account: e.GMAIL_USER, options: { service: 'gmail', auth: { user: e.GMAIL_USER, pass: e.GMAIL_APP_PASSWORD.replace(/\s+/g, '') } } };
+  if (e.SMTP_HOST) {
+    const port = Number(e.SMTP_PORT) || 587;
+    return { account: e.MAIL_FROM || e.SMTP_USER || e.SMTP_HOST, options: { host: e.SMTP_HOST, port, secure: port === 465, auth: e.SMTP_USER ? { user: e.SMTP_USER, pass: e.SMTP_PASS || '' } : undefined } };
+  }
+  return null;
+}
+
+// ---- schedules ----
+const q = {
+  all: db.prepare('SELECT * FROM mail_schedules ORDER BY send_time, id'),
+  one: db.prepare('SELECT * FROM mail_schedules WHERE id = ?'),
+  insert: db.prepare('INSERT INTO mail_schedules (name, send_time, report_day, recipients, active) VALUES (?, ?, ?, ?, ?)'),
+  update: db.prepare('UPDATE mail_schedules SET name = ?, send_time = ?, report_day = ?, recipients = ?, active = ?, send_now = ?, last_run_date = ? WHERE id = ?'),
+  remove: db.prepare('DELETE FROM mail_schedules WHERE id = ?'),
+  result: db.prepare('UPDATE mail_schedules SET last_status = ?, last_sent_at = COALESCE(?, last_sent_at), send_now = 0, last_run_date = COALESCE(?, last_run_date) WHERE id = ?'),
+};
+const shape = (s) => ({ id: s.id, name: s.name, send_time: s.send_time, report_day: s.report_day, recipients: json(s.recipients, []), active: !!s.active, send_now: !!s.send_now, last_status: s.last_status, last_sent_at: s.last_sent_at });
+const listSchedules = () => q.all.all().map(shape);
+
+function clean(input, base) {
+  const out = Object.assign({}, base);
+  if (input.name !== undefined) out.name = String(input.name || '').trim().slice(0, 80);
+  if (input.send_time !== undefined) out.send_time = String(input.send_time || '').slice(0, 5);
+  if (input.report_day !== undefined) out.report_day = input.report_day === 'previous' ? 'previous' : 'today';
+  if (input.recipients !== undefined) out.recipients = [...new Set((Array.isArray(input.recipients) ? input.recipients : []).map((r) => String(r).trim().toLowerCase()).filter(Boolean))];
+  if (input.active !== undefined) out.active = !!input.active;
+  if (input.send_now !== undefined) out.send_now = !!input.send_now;
+  if (!out.name) throw new HttpError(400, 'Give the schedule a name.');
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(out.send_time)) throw new HttpError(400, 'Pick a send time.');
+  const bad = out.recipients.filter((r) => !EMAIL_RE.test(r));
+  if (bad.length) throw new HttpError(400, 'Check these addresses: ' + bad.join(', '));
+  if (out.recipients.length > 100) throw new HttpError(400, 'A schedule can have at most 100 recipients.');
+  return out;
+}
+function createSchedule(input) {
+  const s = clean(input || {}, { name: '', send_time: '', report_day: 'today', recipients: [], active: true, send_now: false });
+  const r = q.insert.run(s.name, s.send_time, s.report_day, JSON.stringify(s.recipients), s.active ? 1 : 0);
+  return shape(q.one.get(Number(r.lastInsertRowid)));
+}
+function updateSchedule(id, input) {
+  const cur = q.one.get(Number(id));
+  if (!cur) throw new HttpError(404, 'That schedule no longer exists.');
+  const s = clean(input || {}, shape(cur));
+  if (s.send_now && !s.recipients.length) throw new HttpError(400, 'Add at least one recipient first.');
+  const lastRun = s.send_time !== cur.send_time ? null : cur.last_run_date; // a new time may still run today
+  q.update.run(s.name, s.send_time, s.report_day, JSON.stringify(s.recipients), s.active ? 1 : 0, s.send_now ? 1 : 0, lastRun, cur.id);
+  return shape(q.one.get(cur.id));
+}
+function removeSchedule(id) { q.remove.run(Number(id)); return { ok: true }; }
+
+// ---- the report ----
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function niceDate(date) {
+  const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec(date);
+  return m ? new Date(Date.UTC(+m[3], +m[2] - 1, +m[1])).toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : date;
+}
+
+function buildReport(date) {
+  const rows = P.finalize(store.visitsFor(date));
+  if (!rows.length) return null;
+  const f = M.fmt, agg = M.aggregate(rows);
+  const groups = M.groupRows(rows, 'employee').sort((a, b) => b.agg.visited - a.agg.visited || a.label.localeCompare(b.label));
+  const boardUrl = store.getSetting('board_url') || '';
+  const td = 'padding:6px 9px;border-bottom:1px solid #e6e2d8;', num = td + 'text-align:right;white-space:nowrap;';
+  const th = 'padding:7px 9px;text-align:left;background:#f3efe6;border-bottom:2px solid #d8d2c4;font-size:12px;';
+  const ratio = (a, b) => (b ? `${f.int(a)} / ${f.int(b)} <span style="color:#777">(${f.pct(a / b)})</span>` : '—');
+  const tile = (label, value) => `<td style="padding:10px 14px;border:1px solid #e6e2d8;background:#fbf9f4"><div style="font-size:11px;color:#777;text-transform:uppercase;letter-spacing:.04em">${label}</div><div style="font-size:17px;font-weight:700;margin-top:3px">${value}</div></td>`;
+  const line = (g, bold) => `<tr${bold ? ' style="font-weight:700;background:#f8f5ee"' : ''}><td style="${td}">${esc(g.label)}${g.sub ? `<br><span style="color:#888;font-size:11px">${esc(g.sub)}</span>` : ''}</td><td style="${td}">${esc(g.roleLabel || '')}</td>` +
+    `<td style="${num}">${ratio(g.agg.visited, g.agg.outlets)}</td><td style="${num}">${ratio(g.agg.buying.visited, g.agg.buying.total)}</td><td style="${num}">${ratio(g.agg.nonBuying.visited, g.agg.nonBuying.total)}</td>` +
+    `<td style="${num}">${ratio(g.agg.visi.visited, g.agg.visi.total)}</td><td style="${num}">${f.int(g.agg.ordersReceived)}</td><td style="${num}">${f.num(g.agg.achieved)} / ${f.num(g.agg.target)}</td>` +
+    `<td style="${num}">${f.inr(g.agg.orderValue)}</td><td style="${num}">${f.inr(g.agg.invoiceValue)}</td><td style="${num}">${f.inr(g.agg.collection)}</td></tr>`;
+  const visitedBlocks = groups.filter((g) => g.agg.visited > 0).map((g) => {
+    const seen = g.rows.filter((r) => r.visited), show = seen.slice(0, 40);
+    return `<p style="margin:10px 0 2px"><b>${esc(g.label)}</b> <span style="color:#777">— ${seen.length} visited, ${g.agg.ordersReceived} order${g.agg.ordersReceived === 1 ? '' : 's'}</span></p>` +
+      `<p style="margin:0;color:#444;line-height:1.5">${show.map((r) => esc(r.outlet) + (r.orderReceived ? ` <span style="color:#1d7a46">(order ${f.inr(r.orderValue)})</span>` : '')).join(' · ')}${seen.length > show.length ? ` · <i>+${seen.length - show.length} more in the Excel copy</i>` : ''}</p>`;
+  }).join('');
+  const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#222;max-width:1100px">
+<h2 style="margin:0 0 4px">Target vs Achieved — ${esc(niceDate(date))}</h2>
+<p style="margin:0 0 14px;color:#666">${f.int(agg.outlets)} outlets · ${groups.length} employees · ${new Set(rows.map((r) => r.state)).size} states</p>
+<table style="border-collapse:collapse;margin-bottom:16px"><tr>${tile('Outlets visited', ratio(agg.visited, agg.outlets))}${tile('Buying visited', ratio(agg.buying.visited, agg.buying.total))}${tile('Orders', f.int(agg.ordersReceived))}${tile('Crates', `${f.num(agg.achieved)} / ${f.num(agg.target)}`)}</tr>
+<tr>${tile('Order value', f.inr(agg.orderValue))}${tile('Invoice value', f.inr(agg.invoiceValue))}${tile('Collection', f.inr(agg.collection))}${tile('Burn (buying outlets missed)', `${f.inr(agg.burn)} <span style="font-size:12px;font-weight:400;color:#777">${f.int(agg.missedBuying)} outlets</span>`)}</tr></table>
+<h3 style="margin:0 0 6px">Who visited what</h3>
+<table style="border-collapse:collapse;width:100%;font-size:12.5px"><tr>${['Name', 'Role', 'Visited', 'Buying visited', 'Non-buying visited', 'Visicooler visited', 'Orders', 'Achieved / target', 'Order value', 'Invoice value', 'Collection'].map((h, i) => `<th style="${th}${i > 1 ? 'text-align:right;' : ''}">${h}</th>`).join('')}</tr>
+${groups.map((g) => line(g, false)).join('\n')}
+${line({ label: 'All rows', sub: `${groups.length} employees`, roleLabel: '', agg }, true)}</table>
+<h3 style="margin:18px 0 2px">Outlets visited</h3>
+${visitedBlocks || '<p style="color:#777">No outlet was visited.</p>'}
+<p style="margin-top:18px;color:#777">The attached Excel file has the full table and every outlet.${boardUrl ? ` Open the live board: <a href="${esc(boardUrl)}">${esc(boardUrl)}</a>` : ''}</p>
+</div>`;
+
+  const wb = XLSX.utils.book_new();
+  const add = (name, aoa) => { const ws = XLSX.utils.aoa_to_sheet(aoa); ws['!cols'] = aoa[0].map((_, i) => ({ wch: Math.min(40, Math.max(9, ...aoa.slice(0, 300).map((r) => String(r[i] == null ? '' : r[i]).length + 2))) })); XLSX.utils.book_append_sheet(wb, ws, name); };
+  add('Who visited what', T.summaryAoa(groups, 'employee'));
+  add('Outlets', [['Date', 'State', 'Franchise', 'Route', 'Route code', 'Outlet', 'Outlet ID', 'Employee', 'Reporting to', 'Beat Pulse', 'Type', 'Visicooler', 'Key outlet', 'Activity status', 'Visited', 'Order received', 'Duration (min)', 'Target (crates)', 'Achieved (crates)', 'Target tag', 'Sales order value', 'Sales invoice value', 'Cash collection']]
+    .concat(rows.map((r) => [r.date, r.state, r.franchise, r.route, r.routeCode, r.outlet, r.outletId, r.employee, r.manager, r.pulse, r.buying, r.isVisicooler ? 'Yes' : 'No', r.keyOutlet, r.activity,
+      r.visited ? 'Yes' : 'No', r.orderReceived ? 'Yes' : 'No', r.durationMin === null ? '' : Math.round(r.durationMin * 10) / 10, r.hasTarget ? r.target : '', r.achieved || 0, r.targetTag, r.orderValue, r.invoiceValue, r.collection])));
+  return {
+    subject: `Target vs Achieved — ${date} — ${f.int(agg.visited)}/${f.int(agg.outlets)} outlets visited (${f.pct(agg.coverage)})`,
+    html,
+    attachments: [{ filename: `Target vs Achieved ${date}.xlsx`, content: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) }],
+  };
+}
+
+// ---- sending ----
+function istNow() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+  const prev = new Date(Date.UTC(+p.year, +p.month - 1, +p.day) - 86400000);
+  const two = (n) => String(n).padStart(2, '0');
+  return { date: `${p.day}-${p.month}-${p.year}`, previous: `${two(prev.getUTCDate())}-${two(prev.getUTCMonth() + 1)}-${prev.getUTCFullYear()}`, minutes: +p.hour * 60 + +p.minute };
+}
+function countSent(n) {
+  const today = istNow().date, c = json(store.getSetting('mail_counter'), null) || {};
+  const next = { date: today, count: (c.date === today ? c.count || 0 : 0) + n };
+  if (n) store.setSetting('mail_counter', JSON.stringify(next));
+  return next.count;
+}
+let lastError = '';
+
+async function send(schedule, t) {
+  const cfg = transportConfig();
+  if (!cfg) return { status: 'Error — email sending is not set up on the server' };
+  const date = schedule.report_day === 'previous' ? t.previous : t.date;
+  const recipients = json(schedule.recipients, []);
+  if (!recipients.length) return { status: 'Skipped — no recipients' };
+  const report = buildReport(date);
+  if (!report) return { status: `Skipped — no data for ${date}` };
+  try {
+    await nodemailer.createTransport(cfg.options).sendMail({ from: process.env.MAIL_FROM || cfg.account, to: recipients, subject: report.subject, html: report.html, attachments: report.attachments });
+    countSent(recipients.length); lastError = '';
+    return { status: `Sent — ${date} · ${recipients.length} recipient${recipients.length === 1 ? '' : 's'}`, sentAt: now() };
+  } catch (e) {
+    lastError = String(e.message || e).slice(0, 200);
+    console.error(`Mail "${schedule.name}" failed:`, lastError);
+    return { status: 'Error — ' + lastError };
+  }
+}
+
+let busy = false;
+async function tick() {
+  if (busy) return;
+  busy = true;
+  try {
+    const t = istNow();
+    for (const s of q.all.all()) {
+      const manual = !!s.send_now;
+      if (!manual) {
+        if (!s.active || s.last_run_date === t.date || !json(s.recipients, []).length) continue;
+        const [h, m] = s.send_time.split(':').map(Number), late = t.minutes - (h * 60 + m);
+        if (late < 0 || late > GRACE_MIN) continue;
+      }
+      const r = await send(s, t);
+      q.result.run(r.status, r.sentAt || null, manual ? null : t.date, s.id); // "Send now" does not use up the daily run
+    }
+  } catch (e) { console.error('Mail check failed:', e); }
+  finally { busy = false; }
+}
+
+function status() {
+  const cfg = transportConfig();
+  return { configured: !!cfg, account: cfg ? cfg.account : '', sentToday: countSent(0), lastError, latestUpload: store.latestUpload() };
+}
+
+module.exports = { listSchedules, createSchedule, updateSchedule, removeSchedule, status, tick, buildReport };

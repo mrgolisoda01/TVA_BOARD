@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Target vs Achieved Board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="css/app.css">
+<script src="vendor/xlsx.full.min.js" defer></script>
+<script src="vendor/chart.umd.js" defer></script>
+</head>
+<body class="is-anon">
+<div class="login" id="login" hidden>
+  <form class="login-card card" id="loginForm" autocomplete="on">
+    <svg class="brand-mark login-mark" viewBox="0 0 32 48" aria-hidden="true" focusable="false">
+      <path d="M11 2h10v6.5c0 2 .6 3 1.6 4.4L25 16.5c1.7 2.4 2.5 5 2.5 8V42a4 4 0 0 1-4 4H8.5a4 4 0 0 1-4-4V24.5c0-3 .8-5.6 2.5-8l2.4-3.6C10.4 11.5 11 10.5 11 8.5V2z" fill="currentColor" opacity=".18"/>
+      <path d="M11 2h10v6.5c0 2 .6 3 1.6 4.4L25 16.5c1.7 2.4 2.5 5 2.5 8V42a4 4 0 0 1-4 4H8.5a4 4 0 0 1-4-4V24.5c0-3 .8-5.6 2.5-8l2.4-3.6C10.4 11.5 11 10.5 11 8.5V2z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
+      <circle cx="16" cy="13" r="3.2" fill="currentColor"/>
+    </svg>
+    <h1 class="login-title">Target vs Achieved Board</h1>
+    <p class="card-sub">Sign in to see the board.</p>
+    <label class="field">Username <input id="loginUser" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+    <label class="field">Password <input id="loginPass" name="password" type="password" autocomplete="current-password" required></label>
+    <p class="login-error" id="loginError" hidden></p>
+    <button class="btn btn-primary login-btn" id="loginBtn" type="submit">Sign in</button>
+    <p class="card-sub login-note">Viewers can see everything and use the filters. Uploading, importing, exporting and Settings are for the admin login.</p>
+  </form>
+</div>
+<nav class="rail" aria-label="Sections">
+  <button type="button" class="rail-btn is-active" id="railBoard" data-view="board" title="Board">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h7v6H4zM13 5h7v3h-7zM13 10h7v9h-7zM4 13h7v6H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    Board
+  </button>
+  <button type="button" class="rail-btn" id="railTrends" data-view="trends" title="Trends">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-6 4 4 4-6 5-3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 6h5v5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    Trends
+  </button>
+  <button type="button" class="rail-btn" id="railPjp" data-view="pjp" title="PJP — monthly route plan">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 10h17M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M7 14h3M12.5 14h4.5M7 17h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    PJP
+  </button>
+  <button type="button" class="rail-btn admin-only" id="railSettings" data-view="settings" title="Settings">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+    Settings
+  </button>
+</nav>
+<div class="app" id="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 48" aria-hidden="true" focusable="false">
+        <path d="M11 2h10v6.5c0 2 .6 3 1.6 4.4L25 16.5c1.7 2.4 2.5 5 2.5 8V42a4 4 0 0 1-4 4H8.5a4 4 0 0 1-4-4V24.5c0-3 .8-5.6 2.5-8l2.4-3.6C10.4 11.5 11 10.5 11 8.5V2z" fill="currentColor" opacity=".18"/>
+        <path d="M11 2h10v6.5c0 2 .6 3 1.6 4.4L25 16.5c1.7 2.4 2.5 5 2.5 8V42a4 4 0 0 1-4 4H8.5a4 4 0 0 1-4-4V24.5c0-3 .8-5.6 2.5-8l2.4-3.6C10.4 11.5 11 10.5 11 8.5V2z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
+        <circle cx="16" cy="13" r="3.2" fill="currentColor"/>
+        <path d="M9 30c3-1 5-3 7-6M9 36c2.5-.6 4-1.6 5.5-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity=".6"/>
+      </svg>
+      <div class="brand-text">
+        <h1 class="brand-title">Target vs Achieved Board</h1>
+        <p class="brand-sub" id="datasetLine">Loading the board…</p>
+        <p class="brand-sub brand-sub-2" id="burnLine" hidden></p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn btn-ghost btn-sm auth-btn" id="authBtn" type="button" title="Sign out"><span id="authWho">…</span> · Sign out</button>
+      <button class="btn btn-ghost" id="warningsBtn" type="button" hidden>Notes</button>
+      <label class="btn btn-primary admin-only" for="fileInput">
+        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M10 3v10m0-10L6 7m4-4 4 4M4 13v2a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Upload Excel
+      </label>
+      <input type="file" id="fileInput" accept=".xlsx,.xls,.xlsm,.csv" hidden>
+      <label class="btn btn-ghost admin-only" for="refInput" id="refBtn" title="Outlet report (sales by outlet, one month or more). Used only for the burn calculation — it does not change the board or Trends data.">
+        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M4 16V9m4 7V5m4 11v-5m4 5V7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        Outlet report <span class="btn-note">burn only</span>
+      </label>
+      <input type="file" id="refInput" accept=".xlsx,.xls,.xlsm,.csv" hidden>
+    </div>
+  </header>
+
+  <div class="view" id="viewBoard">
+
+  <section class="filters" aria-label="Filters">
+    <div class="field">
+      <label for="fDate">Date</label>
+      <select id="fDate"></select>
+    </div>
+    <div class="field">
+      <label for="fState">State</label>
+      <select id="fState"></select>
+    </div>
+    <div class="field">
+      <label for="fFranchise">Franchise</label>
+      <select id="fFranchise"></select>
+    </div>
+    <div class="field field-wide">
+      <label for="fEmployee">Employee</label>
+      <select id="fEmployee"></select>
+    </div>
+    <div class="field">
+      <label for="fManager">Reporting to</label>
+      <select id="fManager"></select>
+    </div>
+    <div class="field field-chips">
+      <span class="field-label">Role</span>
+      <div class="chips" id="roleChips" role="group" aria-label="Role filter"></div>
+    </div>
+    <button class="btn btn-ghost btn-reset" id="resetFilters" type="button">Reset</button>
+  </section>
+
+  <section class="kpis" id="kpis" aria-label="Key figures"></section>
+
+  <section class="charts" aria-label="Charts">
+    <article class="card chart-card">
+      <header class="card-head">
+        <div>
+          <h2>Coverage by outlet type</h2>
+          <p class="card-sub">Visited vs not visited, for buying, non-buying and visicooler outlets</p>
+        </div>
+      </header>
+      <div class="chart-box chart-box-sm"><canvas id="chCoverageType"></canvas></div>
+    </article>
+
+    <article class="card chart-card">
+      <header class="card-head">
+        <div>
+          <h2>Beat Pulse mix</h2>
+          <p class="card-sub">Active, To be Dormant, Dormant and Dead count as buying outlets</p>
+        </div>
+      </header>
+      <div class="chart-box chart-box-sm chart-box-donut">
+        <canvas id="chBeatMix"></canvas>
+        <div class="donut-center" id="beatMixCenter"></div>
+      </div>
+    </article>
+
+    <article class="card chart-card">
+      <header class="card-head">
+        <div>
+          <h2>Visit outcome</h2>
+          <p class="card-sub">What happened at each outlet today</p>
+        </div>
+      </header>
+      <div class="chart-box chart-box-sm chart-box-donut">
+        <canvas id="chOutcome"></canvas>
+        <div class="donut-center" id="outcomeCenter"></div>
+      </div>
+    </article>
+
+    <article class="card chart-card chart-card-wide">
+      <header class="card-head">
+        <div>
+          <h2>Coverage by employee</h2>
+          <p class="card-sub">Buying outlets visited, non-buying outlets visited, and outlets not visited</p>
+        </div>
+      </header>
+      <div class="chart-box chart-box-grow"><canvas id="chCoverageEmp"></canvas></div>
+    </article>
+
+    <article class="card chart-card">
+      <header class="card-head">
+        <div>
+          <h2>Target vs achieved</h2>
+          <p class="card-sub">Crates, per employee</p>
+        </div>
+      </header>
+      <div class="chart-box chart-box-grow"><canvas id="chTargetEmp"></canvas></div>
+    </article>
+
+    <article class="card chart-card">
+      <header class="card-head">
+        <div>
+          <h2>Sales by employee</h2>
+          <p class="card-sub">Sales order value, sales invoice value and cash collected (₹)</p>
+        </div>
+      </header>
+      <div class="chart-box chart-box-grow"><canvas id="chSalesEmp"></canvas></div>
+    </article>
+  </section>
+
+  <section class="card table-card" aria-label="Who visited what">
+    <header class="card-head card-head-wrap">
+      <div>
+        <h2>Who visited what</h2>
+        <p class="card-sub" id="summaryMeta"></p>
+      </div>
+      <div class="head-tools">
+        <div class="seg" id="groupBy" role="group" aria-label="Group rows by">
+          <button type="button" class="seg-btn is-active" data-value="employee">Employee</button>
+          <button type="button" class="seg-btn" data-value="manager">Reporting to</button>
+          <button type="button" class="seg-btn" data-value="franchise">Franchise</button>
+          <button type="button" class="seg-btn" data-value="state">State</button>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="copySummary" type="button">Copy CSV</button>
+        <button class="btn btn-ghost btn-sm admin-only" id="exportSummary" type="button">Export Excel</button>
+      </div>
+    </header>
+    <div class="table-wrap">
+      <table class="data-table" id="summaryTable"></table>
+    </div>
+    <p class="table-hint" id="summaryHint">Click a row to focus on that employee.</p>
+  </section>
+
+  <section class="card table-card" aria-label="Outlet detail">
+    <header class="card-head card-head-wrap">
+      <div>
+        <h2>Outlet detail</h2>
+        <p class="card-sub" id="outletMeta"></p>
+      </div>
+      <div class="head-tools">
+        <input class="search" id="outletSearch" type="search" placeholder="Search outlet, route, employee…" aria-label="Search outlets">
+        <div class="seg" id="visitSeg" role="group" aria-label="Visit state">
+          <button type="button" class="seg-btn is-active" data-value="all">All</button>
+          <button type="button" class="seg-btn" data-value="visited">Visited</button>
+          <button type="button" class="seg-btn" data-value="not">Not visited</button>
+        </div>
+        <button class="btn btn-ghost btn-sm admin-only" id="copyOutlets" type="button">Copy CSV</button>
+      </div>
+    </header>
+    <div class="chips chips-row" id="outletChips" role="group" aria-label="Quick filters">
+      <button type="button" class="chip" data-chip="buying">Buying</button>
+      <button type="button" class="chip" data-chip="nonbuying">Non-buying</button>
+      <button type="button" class="chip" data-chip="visicooler">Visicooler</button>
+      <button type="button" class="chip" data-chip="order">Order received</button>
+      <button type="button" class="chip" data-chip="top">Top outlet</button>
+      <button type="button" class="chip" data-chip="notarget">No target</button>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="outletTable"></table>
+    </div>
+    <div class="table-foot">
+      <span id="outletCount"></span>
+      <button class="btn btn-ghost btn-sm" id="showMore" type="button" hidden>Show 50 more</button>
+    </div>
+  </section>
+
+  <footer class="notes">
+    <h3>How the numbers are read</h3>
+    <dl>
+      <div><dt>Buying outlet</dt><dd>Beat Pulse is Active, To be Dormant, Dormant or Dead.</dd></div>
+      <div><dt>Non-buying outlet</dt><dd>Beat Pulse is Non-Productive Outlet. Outlets with no Beat Pulse match are shown as Unmapped.</dd></div>
+      <div><dt>Visicooler outlet</dt><dd>Visicooler Status is Visicooler.</dd></div>
+      <div><dt>Visited</dt><dd>Activity Status starts with "Visited" (order received or not).</dd></div>
+      <div><dt>Target / Achieved</dt><dd>Target in crates from the Target column (Sheet1 lookup). Achieved is Achieved Total Crate.</dd></div>
+      <div><dt>Key outlet</dt><dd>Top Outlet when target is 3 crates or more, Normal Outlet when below, blank when no target. Recomputed here so outlets with no target are not counted as Top.</dd></div>
+    </dl>
+  </footer>
+
+  </div><!-- /viewBoard -->
+
+  <div class="view" id="viewTrends" hidden>
+  <section class="card" aria-label="Trends">
+    <header class="card-head card-head-wrap">
+      <div>
+        <h2>Trends</h2>
+        <p class="card-sub" id="trendMeta">Loading the last two weeks…</p>
+      </div>
+      <div class="head-tools trend-tools">
+        <label class="field-inline">State <select id="trendState" aria-label="State"><option value="all">All states</option></select></label>
+        <button class="btn btn-ghost btn-sm admin-only" id="trendExport" type="button">Export Excel</button>
+        <button class="btn btn-ghost btn-sm" id="trendRefresh" type="button">Refresh</button>
+      </div>
+    </header>
+    <div class="trend-controls">
+      <div class="chips" id="trendModes" role="group" aria-label="Compare by">
+        <button type="button" class="chip is-active" data-mode="day">Day vs day</button>
+        <button type="button" class="chip" data-mode="week">Week vs week</button>
+        <button type="button" class="chip" data-mode="month">Month vs month</button>
+        <button type="button" class="chip" data-mode="custom">Custom range</button>
+      </div>
+      <div class="period" data-for="day">
+        <input type="date" id="tdA" aria-label="First day"> <span class="arrow">vs</span> <input type="date" id="tdB" aria-label="Second day">
+      </div>
+      <div class="period" data-for="week" hidden>
+        <span class="kpi-label">Week of</span> <input type="date" id="twA" aria-label="First week"> <span class="arrow">vs week of</span> <input type="date" id="twB" aria-label="Second week">
+      </div>
+      <div class="period" data-for="month" hidden>
+        <input type="month" id="tmA" aria-label="First month"> <span class="arrow">vs</span> <input type="month" id="tmB" aria-label="Second month">
+      </div>
+      <div class="period" data-for="custom" hidden>
+        <input type="date" id="tcAFrom" aria-label="First range from"> <span class="arrow">→</span> <input type="date" id="tcATo" aria-label="First range to">
+        <span class="arrow">vs</span>
+        <input type="date" id="tcBFrom" aria-label="Second range from"> <span class="arrow">→</span> <input type="date" id="tcBTo" aria-label="Second range to">
+      </div>
+      <p class="card-sub" id="trendAvail"></p>
+    </div>
+    <div class="trend-kpis kpis" id="trendKpis"></div>
+    <p class="table-hint" id="trendNote"></p>
+  </section>
+
+  <section class="card" aria-label="Comparison">
+    <header class="card-head card-head-wrap">
+      <div>
+        <h2 id="trendCmpTitle">Comparison</h2>
+        <p class="card-sub" id="trendCmpSub"></p>
+      </div>
+      <div class="head-tools"><span class="card-sub legend"><span class="delta is-good">▲ ▼ green</span> = better · <span class="delta is-bad">▲ ▼ red</span> = worse · for burn and missed outlets, lower is better</span></div>
+    </header>
+    <div class="table-wrap"><table class="data-table cmp-table" id="trendCmpTable"></table></div>
+  </section>
+
+  <section class="card" aria-label="Daily trend">
+    <header class="card-head">
+      <div>
+        <h2 id="trendChartTitle">Day by day — burn vs recovered</h2>
+        <p class="card-sub" id="trendBurnDef">Burn = target × 24 bottles × shop price on buying outlets not visited · Recovered = sales invoiced through visits · line = outlet coverage</p>
+      </div>
+    </header>
+    <div class="chart-box"><canvas id="chTrend"></canvas></div>
+  </section>
+
+  <section class="card" aria-label="By state">
+    <header class="card-head">
+      <div>
+        <h2>By state</h2>
+        <p class="card-sub" id="trendStateSub"></p>
+      </div>
+    </header>
+    <div class="table-wrap"><table class="data-table cmp-wide" id="trendStateTable"></table></div>
+  </section>
+
+  <section class="card" aria-label="By employee">
+    <header class="card-head">
+      <div>
+        <h2>By employee</h2>
+        <p class="card-sub" id="trendEmpSub"></p>
+      </div>
+    </header>
+    <div class="table-wrap"><table class="data-table cmp-wide" id="trendEmpTable"></table></div>
+    <p class="table-hint">Sorted by the later side's burn, highest first.</p>
+  </section>
+  </div><!-- /viewTrends -->
+
+  <div class="view" id="viewPjp" hidden>
+  <section class="card" aria-label="PJP">
+    <header class="card-head card-head-wrap">
+      <div>
+        <h2>PJP — monthly route plan</h2>
+        <p class="card-sub" id="pjpMeta">Pick an employee and a month, then import the plan from Excel (DATE · DAY · ROUTE NAME WITH NO) or fill it in below. It is saved for everyone.</p>
+      </div>
+      <div class="head-tools pjp-tools">
+        <div class="field-inline">State
+          <div class="msel" id="pjpStateSel"><button type="button" class="msel-btn" aria-haspopup="true" aria-expanded="false"><span class="msel-label">All states</span><span class="msel-caret" aria-hidden="true">▾</span></button>
+            <div class="msel-pop" hidden><div class="msel-actions"><button type="button" data-act="all">All</button><button type="button" data-act="none">Clear</button></div><div class="msel-list"></div></div></div>
+        </div>
+        <div class="field-inline">Designation
+          <div class="msel" id="pjpRoleSel"><button type="button" class="msel-btn" aria-haspopup="true" aria-expanded="false"><span class="msel-label">All designations</span><span class="msel-caret" aria-hidden="true">▾</span></button>
+            <div class="msel-pop" hidden><div class="msel-actions"><button type="button" data-act="all">All</button><button type="button" data-act="none">Clear</button></div><div class="msel-list"></div></div></div>
+        </div>
+        <label class="field-inline">Month <input type="month" id="pjpMonth" aria-label="Month"></label>
+        <label class="field-inline">Employee <select id="pjpEmployee" aria-label="Employee"></select></label>
+        <label class="btn btn-primary btn-sm admin-only" for="pjpImportInput">Import Excel</label>
+        <input type="file" id="pjpImportInput" accept=".xlsx,.xls,.xlsm,.csv" hidden>
+        <button class="btn btn-ghost btn-sm admin-only" id="pjpExport" type="button">Export Excel</button>
+      </div>
+    </header>
+    <div class="pjp-kpis kpis" id="pjpKpis"></div>
+  </section>
+
+  <section class="card" aria-label="Beat of the day">
+    <header class="card-head card-head-wrap">
+      <div>
+        <h2 id="pjpDayTitle">Beat of the day</h2>
+        <p class="card-sub" id="pjpDaySub">Which beat each BDE, BDM and state head is scheduled on.</p>
+      </div>
+      <div class="head-tools">
+        <div class="chips" id="pjpDayChips" role="group" aria-label="Day">
+          <button type="button" class="chip" data-day="-1">Yesterday</button>
+          <button type="button" class="chip is-active" data-day="0">Today</button>
+          <button type="button" class="chip" data-day="1">Tomorrow</button>
+        </div>
+        <input type="date" id="pjpDayDate" class="pjp-date-input" aria-label="Date">
+        <button class="btn btn-ghost btn-sm admin-only" id="pjpDayExport" type="button">Export Excel</button>
+      </div>
+    </header>
+    <div class="table-wrap"><table class="data-table pjp-day" id="pjpDayTable"></table></div>
+    <p class="table-hint">Click an employee to open their month below. Counts are the outlets on that beat in the daily report on the board.</p>
+  </section>
+
+  <section class="card" aria-label="Route plan">
+    <header class="card-head card-head-wrap">
+      <div>
+        <h2 id="pjpTitle">Route plan</h2>
+        <p class="card-sub" id="pjpSub"></p>
+      </div>
+      <div class="head-tools">
+        <span class="card-sub pjp-save" id="pjpSaveState"></span>
+        <button class="btn btn-ghost btn-sm admin-only" id="pjpRepeatWeek" type="button" title="Copy the first 7 days' pattern to the rest of the month">Repeat first week</button>
+        <button class="btn btn-ghost btn-sm admin-only" id="pjpClear" type="button">Clear month</button>
+      </div>
+    </header>
+    <div class="table-wrap"><table class="data-table pjp-table" id="pjpTable"></table></div>
+    <p class="table-hint"><span class="admin-only">Pick a route on each day — every change saves by itself. </span> Buying, non-buying and visicooler are the outlets assigned to this employee on that route in the daily report on the board. An imported route name the report does not know shows in amber: choose the right route once and it is remembered for next month too.</p>
+  </section>
+
+  <section class="card" aria-label="Routes">
+    <header class="card-head">
+      <div>
+        <h2>Routes of this employee</h2>
+        <p class="card-sub" id="pjpRoutesSub"></p>
+      </div>
+    </header>
+    <div class="table-wrap"><table class="data-table pjp-routes" id="pjpRoutesTable"></table></div>
+  </section>
+  </div><!-- /viewPjp -->
+
+  <div class="view" id="viewSettings" hidden>
+  <section class="settings" aria-label="Settings">
+    <aside class="card settings-nav" aria-label="Settings sections">
+      <button type="button" class="is-active" data-section="mail">Mail automation</button>
+      <button type="button" data-section="access">Logins &amp; access</button>
+    </aside>
+
+    <div class="settings-main" id="settingsMail">
+      <section class="card">
+        <header class="card-head card-head-wrap">
+          <div>
+            <h2>Mail automation</h2>
+            <p class="card-sub">Email reports go out automatically at the times below (Indian Standard Time), built from the rows saved for that day. Each email carries the "Who visited what" table, the outlets each employee visited, and an Excel copy.</p>
+          </div>
+          <div class="head-tools">
+            <button class="btn btn-ghost btn-sm" id="mailRefresh" type="button">Refresh</button>
+          </div>
+        </header>
+        <div class="status-grid">
+          <div class="status-item">
+            <span class="kpi-label">Sender</span>
+            <b id="senderState">Checking…</b>
+            <span class="card-sub" id="senderDetail"></span>
+          </div>
+          <div class="status-item">
+            <span class="kpi-label">Emails sent today</span>
+            <b id="senderQuota">—</b>
+            <span class="card-sub">Each recipient of each email counts as one. Gmail allows about 500 a day.</span>
+          </div>
+          <div class="status-item">
+            <span class="kpi-label">Newest upload</span>
+            <b id="uploadState">—</b>
+            <span class="card-sub" id="uploadDetail"></span>
+          </div>
+        </div>
+        <div class="steps" id="senderSteps" hidden>
+          Emails are sent by the board's own server through your mail account. One-time setup, on the computer or host that runs the board:
+          <ol>
+            <li>For Gmail: turn on 2-step verification, then create an <b>App password</b> at <code>myaccount.google.com/apppasswords</code>.</li>
+            <li>Set these two settings for the server (in the <code>.env</code> file next to <code>package.json</code>, or as environment variables on your host): <code>GMAIL_USER=you@gmail.com</code> and <code>GMAIL_APP_PASSWORD=the 16-letter app password</code>. Any other mail service works with <code>SMTP_HOST</code>, <code>SMTP_PORT</code>, <code>SMTP_USER</code>, <code>SMTP_PASS</code>.</li>
+            <li>Restart the server. This box then shows "Running".</li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="card">
+        <header class="card-head card-head-wrap">
+          <div>
+            <h2>Schedules</h2>
+            <p class="card-sub" id="schedMeta">Loading…</p>
+          </div>
+          <div class="head-tools">
+            <button class="btn btn-primary btn-sm" id="schedAdd" type="button">Add schedule</button>
+          </div>
+        </header>
+        <div class="table-wrap">
+          <table class="data-table sched-table" id="schedTable"></table>
+        </div>
+        <p class="table-hint">"Send now" sends that schedule's report within a minute without affecting its daily run. Paused schedules only send with "Send now" — press Resume to make them run daily.</p>
+      </section>
+
+      <section class="card" id="schedFormCard" hidden>
+        <header class="card-head">
+          <div>
+            <h2 id="schedFormTitle">New schedule</h2>
+            <p class="card-sub">The morning report usually covers the previous day; status mails during the day cover today so far.</p>
+          </div>
+        </header>
+        <form id="schedForm" class="form-grid" novalidate>
+          <input type="hidden" id="sfId" value="">
+          <div class="field">
+            <label for="sfName">Name</label>
+            <input id="sfName" type="text" placeholder="Morning report" maxlength="80">
+          </div>
+          <div class="field">
+            <label for="sfTime">Send at (IST)</label>
+            <input id="sfTime" type="time" value="10:00" step="300">
+          </div>
+          <div class="field">
+            <label for="sfDay">Report for</label>
+            <select id="sfDay">
+              <option value="today">Today — status so far</option>
+              <option value="previous">Previous day — full day</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="sfActive">Status</label>
+            <select id="sfActive">
+              <option value="true">Active — runs daily at this time</option>
+              <option value="false">Paused — only "Send now" works</option>
+            </select>
+          </div>
+          <div class="field field-wide">
+            <label for="sfRecipients">Recipients — one per line or comma-separated</label>
+            <textarea id="sfRecipients" rows="3" placeholder="name@company.com"></textarea>
+          </div>
+          <div class="form-actions field-wide">
+            <button class="btn btn-primary" type="submit" id="sfSave">Save schedule</button>
+            <button class="btn btn-ghost" type="button" id="sfCancel">Cancel</button>
+            <span class="card-sub" id="sfError"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <header class="card-head">
+          <div>
+            <h2>Email options</h2>
+            <p class="card-sub">Added at the bottom of every report email so people can open the live board.</p>
+          </div>
+        </header>
+        <div class="form-grid">
+          <div class="field field-wide">
+            <label for="boardUrl">Link to this board (its web address)</label>
+            <input id="boardUrl" type="url" placeholder="https://tva-board.onrender.com">
+          </div>
+          <div class="form-actions field-wide">
+            <button class="btn btn-primary btn-sm" id="boardUrlSave" type="button">Save link</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="settings-main" id="settingsAccess" hidden>
+      <section class="card">
+        <header class="card-head card-head-wrap">
+          <div>
+            <h2>Logins &amp; access</h2>
+            <p class="card-sub"><b>Admin</b> logins can do everything. <b>Viewer</b> logins see the board, Trends and PJP and use the filters, but cannot upload, import, export, edit a plan or open Settings. Give each person their own login so you can remove it later.</p>
+          </div>
+          <div class="head-tools"><button class="btn btn-ghost btn-sm" id="accessRefresh" type="button">Refresh</button></div>
+        </header>
+        <div class="table-wrap"><table class="data-table access-table" id="accessTable"></table></div>
+        <p class="table-hint">A sign-in stays valid for 30 days on that device. Changing a password or removing a login signs it out everywhere. After 5 wrong attempts a login is paused for a minute. "Remove" asks twice.</p>
+      </section>
+      <section class="card">
+        <header class="card-head"><div><h2>Add a login</h2><p class="card-sub">Username: letters, digits, dots, dashes or underscores. Password: at least 6 characters. Tell the person their username and password yourself.</p></div></header>
+        <form class="form-grid" id="userForm" autocomplete="off">
+          <label class="field">Username <input id="userName" autocomplete="off" autocapitalize="none" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{2,31}" required></label>
+          <label class="field">Role <select id="userRole"><option value="viewer">Viewer — see only</option><option value="admin">Admin — everything</option></select></label>
+          <label class="field">Password <input id="userPass" type="password" autocomplete="new-password" minlength="6" required></label>
+          <label class="field">Again <input id="userPass2" type="password" autocomplete="new-password" minlength="6" required></label>
+          <div class="form-actions field-wide"><button class="btn btn-primary btn-sm" type="submit">Add login</button></div>
+        </form>
+      </section>
+      <section class="card">
+        <header class="card-head"><div><h2>Change a password</h2><p class="card-sub">For any login, including your own. At least 6 characters.</p></div></header>
+        <form class="form-grid" id="passForm" autocomplete="off">
+          <label class="field">Login <select id="passUser"></select></label>
+          <label class="field">New password <input id="passNew" type="password" autocomplete="new-password" minlength="6" required></label>
+          <label class="field">Again <input id="passAgain" type="password" autocomplete="new-password" minlength="6" required></label>
+          <div class="form-actions field-wide"><button class="btn btn-primary btn-sm" type="submit">Change password</button></div>
+        </form>
+      </section>
+    </div>
+  </section>
+  </div><!-- /viewSettings -->
+
+  <div class="dropzone" id="dropzone" hidden>
+    <div class="dropzone-inner">Drop the Excel report to load it</div>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <div class="modal" id="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <header class="card-head">
+        <h2 id="modalTitle">Copy</h2>
+        <button class="btn btn-ghost btn-sm" id="modalClose" type="button">Close</button>
+      </header>
+      <p class="card-sub" id="modalText"></p>
+      <textarea id="modalArea" rows="10" readonly aria-label="CSV text"></textarea>
+    </div>
+  </div>
+</div>
+<script src="js/parse.js" defer></script>
+<script src="js/metrics.js" defer></script>
+<script src="js/charts.js" defer></script>
+<script src="js/table.js" defer></script>
+<script src="js/app.js" defer></script>
+</body>
+</html>

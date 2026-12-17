@@ -1,0 +1,23 @@
+{
+  "name": "tva-board",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Target vs Achieved Board - web app with its own backend and database",
+  "main": "server/index.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
+    "test": "node --disable-warning=ExperimentalWarning test/smoke.js",
+    "import-old": "node --disable-warning=ExperimentalWarning scripts/import-from-supabase.js"
+  },
+  "dependencies": {
+    "chart.js": "^4.4.1",
+    "compression": "^1.8.2",
+    "express": "^4.22.3",
+    "nodemailer": "^10.6.7",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  }
+}
