@@ -1417,7 +1417,10 @@
       render();
       return;
     }
-    await loadBoard(state.dates[0].date, false);
+    // Open on the report uploaded last (as the old board did), not simply the latest calendar day —
+    // otherwise an upload for an earlier day seems to vanish on refresh. The list is newest day first, so ties keep the newest day.
+    const last = state.dates.reduce((a, d) => (String(d.uploadedAt || '') > String(a.uploadedAt || '') ? d : a), state.dates[0]);
+    await loadBoard(last.date, false);
   }
 
   // ---------- filters ----------
