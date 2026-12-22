@@ -2,22 +2,26 @@
   "name": "tva-board",
   "version": "2.0.0",
   "private": true,
-  "description": "Target vs Achieved Board - web app with its own backend and database",
-  "main": "server/index.js",
+  "description": "Target vs Achieved Board - web app on Vercel with a Supabase (Postgres) database",
+  "main": "index.js",
   "engines": {
-    "node": ">=22.13"
+    "node": "24.x"
   },
   "scripts": {
-    "start": "node --disable-warning=ExperimentalWarning server/index.js",
-    "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
-    "test": "node --disable-warning=ExperimentalWarning test/smoke.js",
-    "import-old": "node --disable-warning=ExperimentalWarning scripts/import-from-supabase.js"
+    "start": "node server/start.js",
+    "dev": "node --watch server/start.js",
+    "test": "node test/smoke.js",
+    "setup-db": "node scripts/setup-db.js",
+    "import-old": "node scripts/import-from-supabase.js",
+    "vendor": "node scripts/copy-vendor.js"
   },
   "dependencies": {
+    "@vercel/functions": "^4.0.7",
     "chart.js": "^4.4.1",
     "compression": "^1.8.2",
     "express": "^4.22.3",
     "nodemailer": "^10.6.7",
+    "pg": "^8.23.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   }
 }

@@ -444,7 +444,7 @@
           <ol>
             <li>For Gmail: turn on 2-step verification, then create an <b>App password</b> at <code>myaccount.google.com/apppasswords</code>.</li>
             <li>Set these two settings for the server (in the <code>.env</code> file next to <code>package.json</code>, or as environment variables on your host): <code>GMAIL_USER=you@gmail.com</code> and <code>GMAIL_APP_PASSWORD=the 16-letter app password</code>. Any other mail service works with <code>SMTP_HOST</code>, <code>SMTP_PORT</code>, <code>SMTP_USER</code>, <code>SMTP_PASS</code>.</li>
-            <li>Restart the server. This box then shows "Running".</li>
+            <li>Restart the server (on Vercel: redeploy). This box then shows "Ready".</li>
           </ol>
         </div>
       </section>
@@ -462,7 +462,7 @@
         <div class="table-wrap">
           <table class="data-table sched-table" id="schedTable"></table>
         </div>
-        <p class="table-hint">"Send now" sends that schedule's report within a minute without affecting its daily run. Paused schedules only send with "Send now" — press Resume to make them run daily.</p>
+        <p class="table-hint">"Send now" sends that schedule's report straight away without affecting its daily run. Paused schedules only send with "Send now" — press Resume to make them run daily.</p>
       </section>
 
       <section class="card" id="schedFormCard" hidden>

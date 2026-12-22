@@ -1,11 +1,13 @@
 /* Trends and the PJP roster, worked out on the server.
-   Each day is boiled down once to small totals per (state, employee) and kept in memory; a comparison over weeks or
-   months then only adds those totals up, so the page never has to download or crunch the raw rows. */
+   Each day is boiled down once to small totals per (state, employee) and those totals are saved next to the day;
+   a comparison over weeks or months then only adds them up, so neither the page nor the server has to crunch the
+   raw rows again. Everything kept in memory is checked against the database's version first, so several copies of
+   the server always agree. */
 'use strict';
 
 const store = require('./db');
+const { S } = store;
 const { P, M } = require('./core');
-const { events } = require('./ingest');
 const { HttpError } = require('./auth');
 
 const DAY_MS = 86400000;
@@ -39,25 +41,59 @@ function sumAggs(list) {
   return a;
 }
 
-// ---- one day -> totals per (state, employee), cached ----
-const dayCache = new Map(); // dd-mm-yyyy -> [{ state, employee, label, sub, agg }]
-function dayCells(date) {
-  let cells = dayCache.get(date);
-  if (cells) return cells;
-  cells = [];
-  if (store.getDay(date)) {
-    const rows = P.finalize(store.visitsFor(date));
-    const map = new Map();
-    for (const r of rows) {
-      const key = r.state + '\u0000' + r.employee;
-      let c = map.get(key);
-      if (!c) map.set(key, c = { state: r.state, employee: r.employee, label: r.displayName, sub: [r.area, r.franchise].filter(Boolean).join(' · '), rows: [] });
-      c.rows.push(r);
-    }
-    cells = [...map.values()].map((c) => ({ state: c.state, employee: c.employee, label: c.label, sub: c.sub, agg: M.aggregate(c.rows) }));
+// ---- the outlet report (burn basis) used by finalize() everywhere on the server ----
+const dayCache = new Map(); // dd-mm-yyyy -> { v: "<upload>:<reference version>", cells }
+let refLoaded = -1;
+async function ensureReference() {
+  const v = await store.referenceVersion();
+  if (v !== refLoaded) {
+    const ref = v ? await store.getReference() : null;
+    P.setReference(ref ? ref.data : null);
+    refLoaded = ref ? ref.version : 0;
+    dayCache.clear();
   }
-  dayCache.set(date, cells);
-  return cells;
+  return refLoaded;
+}
+
+// ---- one day -> totals per (state, employee) ----
+function cellsOf(rawRows) {
+  const map = new Map();
+  for (const r of P.finalize(rawRows)) {
+    const key = r.state + '\u0000' + r.employee;
+    let c = map.get(key);
+    if (!c) map.set(key, c = { state: r.state, employee: r.employee, label: r.displayName, sub: [r.area, r.franchise].filter(Boolean).join(' · '), rows: [] });
+    c.rows.push(r);
+  }
+  return [...map.values()].map((c) => ({ state: c.state, employee: c.employee, label: c.label, sub: c.sub, agg: M.aggregate(c.rows) }));
+}
+
+// The totals of every stored day among the given ones: Map of dd-mm-yyyy -> cells. Days with no data are left out.
+async function loadCells(times, refV) {
+  const out = new Map();
+  if (!times.length) return out;
+  const metas = await store.all(`SELECT date, date_key, upload_id, cells_ref FROM ${S}.days WHERE date_key = ANY($1::int[])`, [times.map((t) => store.dateKey(str(t)))]);
+  const version = (m) => `${m.upload_id}:${refV}`;
+  const saved = [];
+  for (const m of metas) {
+    const hit = dayCache.get(m.date);
+    if (hit && hit.v === version(m)) out.set(m.date, hit.cells);
+    else if (m.cells_ref === refV) saved.push(m);
+  }
+  if (saved.length) {
+    const rows = await store.all(`SELECT date, cells FROM ${S}.days WHERE date_key = ANY($1::int[]) AND cells IS NOT NULL AND cells_ref = $2`, [saved.map((m) => m.date_key), refV]);
+    for (const r of rows) out.set(r.date, await store.unpack(r.cells));
+  }
+  const todo = metas.filter((m) => !out.has(m.date));
+  for (let i = 0; i < todo.length; i += 20) { // work the days out from their rows, a few at a time, and keep the result
+    const batch = todo.slice(i, i + 20), raw = await store.visitsForKeys(batch.map((m) => m.date_key));
+    for (const m of batch) {
+      const cells = cellsOf(raw.get(m.date) || []);
+      out.set(m.date, cells);
+      await store.run(`UPDATE ${S}.days SET cells = $1, cells_ref = $2 WHERE date_key = $3 AND upload_id IS NOT DISTINCT FROM $4`, [await store.pack(cells), refV, m.date_key, m.upload_id]);
+    }
+  }
+  for (const m of metas) dayCache.set(m.date, { v: version(m), cells: out.get(m.date) });
+  return out;
 }
 
 function readSide(x, name) {
@@ -71,13 +107,18 @@ const daysBetween = (from, to) => { const out = []; for (let t = from; t <= to; 
 
 // Same rules as the page used to apply in the browser: earlier side vs later side, same weekdays when the two
 // periods are equally long and a whole number of weeks apart, then by state and by employee, plus a day-by-day series.
-function compare(body) {
+async function compare(body) {
   let E = readSide(body.earlier, 'first'), L = readSide(body.later, 'second');
   if (E.from > L.from) { const t = E; E = L; L = t; }
   const state = typeof body.state === 'string' && body.state ? body.state : 'all';
 
+  // day by day across both sides (at most 62 days, ending at the later side's end)
+  const hi = Math.max(E.to, L.to), lo = Math.max(E.from, hi - 61 * DAY_MS);
+  const refV = await ensureReference();
+  const loaded = await loadCells([...new Set([...daysBetween(E.from, E.to), ...daysBetween(L.from, L.to), ...daysBetween(lo, hi)])], refV);
+
   const memo = new Map();
-  const all = (t) => dayCells(str(t));
+  const all = (t) => loaded.get(str(t)) || [];
   const cellsFor = (t) => {
     if (state === 'all') return all(t);
     let c = memo.get(t);
@@ -100,8 +141,6 @@ function compare(body) {
   }
   const cellsE = concat(daysE), cellsL = concat(daysL);
 
-  // day by day across both sides (at most 62 days, ending at the later side's end)
-  const hi = Math.max(E.to, L.to), lo = Math.max(E.from, hi - 61 * DAY_MS);
   const stateSet = new Set();
   const days = daysBetween(lo, hi).map((t) => {
     all(t).forEach((c) => { if (c.state) stateSet.add(c.state); });
@@ -136,27 +175,18 @@ function compare(body) {
 
 // ---- PJP roster: the latest row of every outlet per employee and route, over the recent weeks ----
 let rosterCache = null;
-function roster() {
-  if (rosterCache) return rosterCache;
-  const newest = store.newestDayKey();
+async function roster() {
+  const { newest, version } = await store.daysVersion();
+  if (rosterCache && rosterCache.version === version) return rosterCache;
   const latest = new Map();
   if (newest) {
     const cutoff = store.dateKey(str(parse(store.keyToDate(newest)) - ROSTER_DAYS * DAY_MS));
-    for (const r of store.visitsSince(cutoff)) { // oldest first, so a later day overwrites an earlier one
+    for (const r of await store.visitsSince(cutoff)) { // oldest first, so a later day overwrites an earlier one
       latest.set(`${r.employee}|${r.route}|${r.outletId || `${String(r.outlet).toLowerCase()}|${r.routeCode}`}`, r);
     }
   }
-  rosterCache = { version: `${newest}-${latest.size}-${Date.now()}`, cols: ROSTER_COLS, rows: [...latest.values()].map((r) => ROSTER_COLS.map((c) => r[c])) };
+  rosterCache = { version, cols: ROSTER_COLS, rows: [...latest.values()].map((r) => ROSTER_COLS.map((c) => r[c])) };
   return rosterCache;
 }
 
-function loadReference() {
-  const ref = store.getReference();
-  P.setReference(ref ? ref.data : null); // burn basis used by finalize() everywhere on the server
-}
-loadReference();
-
-events.on('daily', (dates) => { dates.forEach((d) => dayCache.delete(d)); rosterCache = null; });
-events.on('reference', () => { loadReference(); dayCache.clear(); });
-
-module.exports = { compare, roster, sumAggs, dayCells, clear: () => { dayCache.clear(); rosterCache = null; loadReference(); } };
+module.exports = { compare, roster, sumAggs, ensureReference };

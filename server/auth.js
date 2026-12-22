@@ -3,35 +3,17 @@
 'use strict';
 
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const { promisify } = require('util');
-const { db, now, DATA_DIR } = require('./db');
+const { S, all, one, run, now } = require('./db');
 
 const scrypt = promisify(crypto.scrypt);
 const COOKIE = 'tva_session';
 const SESSION_DAYS = 30;
 const USER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$/;
 
-const q = {
-  user: db.prepare('SELECT * FROM users WHERE username = ?'),
-  users: db.prepare(`SELECT u.username, u.role, u.last_seen, u.updated_at,
-      (SELECT COUNT(*) FROM sessions s WHERE s.username = u.username AND s.expires_at > ?) AS sessions
-    FROM users u ORDER BY u.role, u.username`),
-  admins: db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'"),
-  count: db.prepare('SELECT COUNT(*) AS n FROM users'),
-  insert: db.prepare('INSERT INTO users (username, role, salt, hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'),
-  setPass: db.prepare('UPDATE users SET salt = ?, hash = ?, updated_at = ? WHERE username = ?'),
-  setRole: db.prepare('UPDATE users SET role = ? WHERE username = ?'),
-  remove: db.prepare('DELETE FROM users WHERE username = ?'),
-  seen: db.prepare('UPDATE users SET last_seen = ? WHERE username = ?'),
-  session: db.prepare('SELECT s.username, s.expires_at, u.role, u.last_seen FROM sessions s JOIN users u ON u.username = s.username WHERE s.token_hash = ?'),
-  addSession: db.prepare('INSERT INTO sessions (token_hash, username, created_at, expires_at) VALUES (?, ?, ?, ?)'),
-  dropSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
-  dropUserSessions: db.prepare('DELETE FROM sessions WHERE username = ?'),
-  dropOtherSessions: db.prepare('DELETE FROM sessions WHERE username = ? AND token_hash <> ?'),
-  purge: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
-};
+// Usernames are matched without regard to capitals.
+const findUser = (name) => one(`SELECT * FROM ${S}.users WHERE lower(username) = lower($1)`, [String(name || '')]);
+const adminCount = async () => (await one(`SELECT COUNT(*) AS n FROM ${S}.users WHERE role = 'admin'`)).n;
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -67,14 +49,14 @@ async function login(username, password) {
   const name = String(username || '').trim().toLowerCase();
   if (!name || !password) throw new HttpError(400, 'Enter your username and password.');
   throttle(name);
-  const user = q.user.get(name);
+  const user = await findUser(name);
   // An unknown login takes as long as a wrong password, so the two cannot be told apart.
   const ok = user ? await passwordMatches(password, user) : (await scrypt(String(password), 'no-such-user-0000', 64), false);
   if (!ok) { miss(name); throw new HttpError(401, 'Wrong username or password.'); }
   misses.delete(name);
   const token = crypto.randomBytes(32).toString('base64url');
-  q.addSession.run(sha(token), user.username, now(), Date.now() + SESSION_DAYS * 86400000);
-  q.seen.run(now(), user.username);
+  await run(`INSERT INTO ${S}.sessions (token_hash, username, created_at, expires_at) VALUES ($1, $2, $3, $4)`, [sha(token), user.username, now(), Date.now() + SESSION_DAYS * 86400000]);
+  await run(`UPDATE ${S}.users SET last_seen = $1 WHERE username = $2`, [now(), user.username]);
   return { token, username: user.username, role: user.role };
 }
 
@@ -93,81 +75,81 @@ function setCookie(req, res, token) {
 }
 
 // Attaches req.user = { username, role } when the cookie is a live sign-in.
-function authenticate(req, res, next) {
+async function identify(req) {
   const token = readCookie(req);
-  if (token) {
-    const s = q.session.get(sha(token));
-    if (s && s.expires_at > Date.now()) {
-      req.user = { username: s.username, role: s.role }; req.sessionHash = sha(token);
-      if (!s.last_seen || Date.now() - new Date(s.last_seen).getTime() > 5 * 60000) q.seen.run(now(), s.username);
-    }
-  }
-  next();
+  if (!token) return;
+  const s = await one(`SELECT s.username, s.expires_at, u.role, u.last_seen FROM ${S}.sessions s JOIN ${S}.users u ON u.username = s.username WHERE s.token_hash = $1`, [sha(token)]);
+  if (!s || s.expires_at <= Date.now()) return;
+  req.user = { username: s.username, role: s.role }; req.sessionHash = sha(token);
+  if (!s.last_seen || Date.now() - new Date(s.last_seen).getTime() > 5 * 60000) await run(`UPDATE ${S}.users SET last_seen = $1 WHERE username = $2`, [now(), s.username]);
 }
+const authenticate = (req, res, next) => { identify(req).then(() => next(), next); };
 const requireUser = (req, res, next) => (req.user ? next() : next(new HttpError(401, 'Sign in to see the board.')));
 const requireAdmin = (req, res, next) => (!req.user ? next(new HttpError(401, 'Sign in to see the board.'))
   : req.user.role !== 'admin' ? next(new HttpError(403, 'Only the admin login can do this.')) : next());
 
-function logout(req) { if (req.sessionHash) q.dropSession.run(req.sessionHash); }
+async function logout(req) { if (req.sessionHash) await run(`DELETE FROM ${S}.sessions WHERE token_hash = $1`, [req.sessionHash]); }
 
 // ---- managing logins (admin) ----
-const listUsers = () => q.users.all(Date.now());
-function mustExist(username) {
-  const u = q.user.get(String(username || ''));
+const listUsers = () => all(`SELECT u.username, u.role, u.last_seen, u.updated_at,
+    (SELECT COUNT(*) FROM ${S}.sessions s WHERE s.username = u.username AND s.expires_at > $1) AS sessions
+  FROM ${S}.users u ORDER BY u.role, u.username`, [Date.now()]);
+async function mustExist(username) {
+  const u = await findUser(username);
   if (!u) throw new HttpError(404, 'That login does not exist.');
   return u;
+}
+async function insertUser(name, role, password) {
+  const { salt, hash } = await hashPassword(password);
+  await run(`INSERT INTO ${S}.users (username, role, salt, hash, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)`, [name, role, salt, hash, now()]);
 }
 async function addUser(username, role, password) {
   const name = String(username || '').trim();
   if (!USER_RE.test(name)) throw new HttpError(400, 'Username: 3 to 32 letters, digits, dots, dashes or underscores, starting with a letter or digit.');
   if (role !== 'admin' && role !== 'viewer') throw new HttpError(400, 'Role must be admin or viewer.');
   checkPassword(password);
-  if (q.user.get(name)) throw new HttpError(409, `The login "${name}" already exists.`);
-  const { salt, hash } = await hashPassword(password);
-  q.insert.run(name, role, salt, hash, now(), now());
+  if (await findUser(name)) throw new HttpError(409, `The login "${name}" already exists.`);
+  await insertUser(name, role, password);
   return { ok: true, username: name, role };
 }
-function removeUser(username, actor) {
-  const u = mustExist(username);
+async function removeUser(username, actor) {
+  const u = await mustExist(username);
   if (u.username.toLowerCase() === actor.username.toLowerCase()) throw new HttpError(400, 'You cannot remove the login you are signed in with.');
-  if (u.role === 'admin' && q.admins.get().n <= 1) throw new HttpError(400, 'This is the only admin login — it cannot be removed.');
-  q.dropUserSessions.run(u.username); q.remove.run(u.username);
+  if (u.role === 'admin' && await adminCount() <= 1) throw new HttpError(400, 'This is the only admin login — it cannot be removed.');
+  await run(`DELETE FROM ${S}.sessions WHERE username = $1`, [u.username]);
+  await run(`DELETE FROM ${S}.users WHERE username = $1`, [u.username]);
   return { ok: true };
 }
-function setRole(username, role, actor) {
-  const u = mustExist(username);
+async function setRole(username, role, actor) {
+  const u = await mustExist(username);
   if (role !== 'admin' && role !== 'viewer') throw new HttpError(400, 'Role must be admin or viewer.');
   if (u.username.toLowerCase() === actor.username.toLowerCase()) throw new HttpError(400, 'You cannot change the role of the login you are signed in with.');
-  if (u.role === 'admin' && role !== 'admin' && q.admins.get().n <= 1) throw new HttpError(400, 'This is the only admin login — it must stay an admin.');
-  q.setRole.run(role, u.username);
+  if (u.role === 'admin' && role !== 'admin' && await adminCount() <= 1) throw new HttpError(400, 'This is the only admin login — it must stay an admin.');
+  await run(`UPDATE ${S}.users SET role = $1 WHERE username = $2`, [role, u.username]);
   return { ok: true, username: u.username, role };
 }
 async function setPassword(username, password, req) {
-  const u = mustExist(username);
+  const u = await mustExist(username);
   checkPassword(password);
   const { salt, hash } = await hashPassword(password);
-  q.setPass.run(salt, hash, now(), u.username);
+  await run(`UPDATE ${S}.users SET salt = $1, hash = $2, updated_at = $3 WHERE username = $4`, [salt, hash, now(), u.username]);
   // signed out everywhere — except the device that just changed its own password
-  if (req && req.user.username.toLowerCase() === u.username.toLowerCase() && req.sessionHash) q.dropOtherSessions.run(u.username, req.sessionHash);
-  else q.dropUserSessions.run(u.username);
+  if (req && req.user.username.toLowerCase() === u.username.toLowerCase() && req.sessionHash) await run(`DELETE FROM ${S}.sessions WHERE username = $1 AND token_hash <> $2`, [u.username, req.sessionHash]);
+  else await run(`DELETE FROM ${S}.sessions WHERE username = $1`, [u.username]);
   return { ok: true };
 }
 
-// First start: there is no login yet, so make the admin one. The password comes from ADMIN_PASSWORD, or a random
-// one is made and written to data/FIRST-LOGIN.txt (and printed) so the owner can sign in and change it.
+// First use: there is no login yet, so make the admin one. The password comes from ADMIN_PASSWORD, or a random one
+// is made and handed back so it can be shown once to the owner.
 async function ensureFirstAdmin() {
-  if (q.count.get().n > 0) return null;
+  if ((await one(`SELECT COUNT(*) AS n FROM ${S}.users`)).n > 0) return null;
   const username = USER_RE.test(process.env.ADMIN_USER || '') ? process.env.ADMIN_USER : 'admin';
   const fromEnv = (process.env.ADMIN_PASSWORD || '').length >= 6;
   const password = fromEnv ? process.env.ADMIN_PASSWORD : crypto.randomBytes(9).toString('base64url');
-  const { salt, hash } = await hashPassword(password);
-  q.insert.run(username, 'admin', salt, hash, now(), now());
-  if (fromEnv) return { username, password: null };
-  const note = path.join(DATA_DIR, 'FIRST-LOGIN.txt');
-  fs.writeFileSync(note, `Target vs Achieved Board — first sign-in\r\n\r\nUsername: ${username}\r\nPassword: ${password}\r\n\r\nSign in, open Settings > Logins & access, change this password, then delete this file.\r\n`);
-  return { username, password, note };
+  await insertUser(username, 'admin', password);
+  return { username, password: fromEnv ? null : password };
 }
 
-const purgeSessions = () => q.purge.run(Date.now());
+const purgeSessions = () => run(`DELETE FROM ${S}.sessions WHERE expires_at <= $1`, [Date.now()]);
 
 module.exports = { HttpError, COOKIE, login, logout, setCookie, authenticate, requireUser, requireAdmin, listUsers, addUser, removeUser, setRole, setPassword, ensureFirstAdmin, purgeSessions };

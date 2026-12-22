@@ -1,17 +1,18 @@
-/* Uploads: the file is streamed to disk, read in a background thread, then saved in one transaction.
+/* Uploads: the page sends a file in small pieces (a single request may not be large), the pieces wait in the
+   database, and when the last one is in the file is read and saved in one transaction.
    A file is either saved completely or not at all — a dropped connection or a bad file changes nothing. */
 'use strict';
 
-const fs = require('fs');
 const path = require('path');
-const { Worker } = require('worker_threads');
-const { EventEmitter } = require('events');
 const store = require('./db');
+const { S } = store;
+const { XLSX, P } = require('./core');
 const { HttpError } = require('./auth');
 
-const MAX_BYTES = (Number(process.env.MAX_UPLOAD_MB) || 150) * 1024 * 1024;
-const KEEP_FILES = Number(process.env.KEEP_FILES) || 120; // original uploads kept on disk as a safety copy
-const events = new EventEmitter(); // 'daily' (dates) and 'reference' — lets the caches drop what changed
+const MAX_BYTES = (Number(process.env.MAX_UPLOAD_MB) || 40) * 1024 * 1024;
+const PART_BYTES = 4 * 1024 * 1024; // the most one piece may hold (the page sends 3 MB pieces)
+const STALE_MS = 6 * 3600000; // pieces of an upload that never finished are cleared after this long
+const ID_RE = /^[a-f0-9]{32}$/;
 
 const safeName = (raw) => {
   let name = String(raw || '');
@@ -19,46 +20,61 @@ const safeName = (raw) => {
   name = path.basename(name.replace(/\\/g, '/')).replace(/[^\w .()\-\[\]&,+]/g, '_').trim().slice(0, 120);
   return name || 'upload.xlsx';
 };
+const checkName = (raw) => {
+  const name = safeName(raw);
+  if (!/\.(xlsx|xlsm|xls|csv)$/i.test(name)) throw new HttpError(400, 'Upload an Excel file (.xlsx, .xlsm, .xls) or a CSV file.');
+  return name;
+};
 
-// Streams the request body to data/files and resolves with where it landed.
-function receive(req) {
-  return new Promise((resolve, reject) => {
-    const name = safeName(req.get('x-file-name'));
-    if (!/\.(xlsx|xlsm|xls|csv)$/i.test(name)) { req.resume(); reject(new HttpError(400, 'Upload an Excel file (.xlsx, .xlsm, .xls) or a CSV file.')); return; }
-    const storedAs = `${new Date().toISOString().replace(/[:.]/g, '-')}_${name}`;
-    const file = path.join(store.FILES_DIR, storedAs);
-    const out = fs.createWriteStream(file);
-    let size = 0, done = false;
-    const fail = (err) => { if (done) return; done = true; out.destroy(); fs.rm(file, { force: true }, () => {}); reject(err); };
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > MAX_BYTES) { req.unpipe(out); req.resume(); fail(new HttpError(413, `That file is larger than ${Math.round(MAX_BYTES / 1048576)} MB.`)); }
-    });
-    req.on('aborted', () => fail(new HttpError(400, 'The upload was interrupted.')));
-    req.on('error', () => fail(new HttpError(400, 'The upload was interrupted.')));
-    out.on('error', (e) => fail(new HttpError(500, 'The server could not store the file: ' + e.message)));
-    out.on('finish', () => {
-      if (done) return;
-      if (!size) { fail(new HttpError(400, 'That file is empty.')); return; }
-      done = true; resolve({ name, storedAs, file, size });
-    });
-    req.pipe(out);
-  });
+// ---- receiving the pieces ----
+async function savePart(req) {
+  const id = String(req.get('x-upload-id') || ''), n = Number(req.get('x-part'));
+  checkName(req.get('x-file-name'));
+  if (!ID_RE.test(id) || !Number.isInteger(n) || n < 0 || n > 2000) throw new HttpError(400, 'The upload was not understood.');
+  const data = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!data || !data.length) throw new HttpError(400, 'That file is empty.');
+  if (data.length > PART_BYTES) throw new HttpError(413, 'That piece of the file is too large.');
+  const have = (await store.one(`SELECT COALESCE(SUM(octet_length(data)), 0) AS bytes FROM ${S}.upload_parts WHERE upload_id = $1 AND n <> $2`, [id, n])).bytes;
+  if (have + data.length > MAX_BYTES) {
+    await dropParts(id);
+    throw new HttpError(413, `That file is larger than ${Math.round(MAX_BYTES / 1048576)} MB.`);
+  }
+  await store.run(`INSERT INTO ${S}.upload_parts (upload_id, n, data, username, created_at) VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (upload_id, n) DO UPDATE SET data = excluded.data, created_at = excluded.created_at`, [id, n, data, req.user.username, Date.now()]);
+  return { ok: true, part: n };
+}
+const dropParts = (id) => store.run(`DELETE FROM ${S}.upload_parts WHERE upload_id = $1`, [id]);
+const dropStaleParts = () => store.run(`DELETE FROM ${S}.upload_parts WHERE created_at < $1`, [Date.now() - STALE_MS]);
+
+// Puts the pieces back together. They are removed whether or not the file turns out to be usable.
+async function collect(req) {
+  const body = req.body || {}, id = String(body.uploadId || '');
+  const name = checkName(body.fileName);
+  if (!ID_RE.test(id)) throw new HttpError(400, 'The upload was not understood.');
+  try {
+    const parts = await store.all(`SELECT n, data FROM ${S}.upload_parts WHERE upload_id = $1 AND username = $2 ORDER BY n`, [id, req.user.username]);
+    if (!parts.length || parts.length !== Number(body.parts) || parts.some((p, i) => p.n !== i)) throw new HttpError(400, 'The upload was interrupted — try again.');
+    const buffer = Buffer.concat(parts.map((p) => p.data));
+    return { name, buffer, size: buffer.length };
+  } finally {
+    await dropParts(id).catch(() => {});
+  }
 }
 
-function parseInWorker(file, name, kind) {
-  return new Promise((resolve, reject) => {
-    const w = new Worker(path.join(__dirname, 'parse-worker.js'), { workerData: { file, name, kind } });
-    let settled = false;
-    w.once('message', (m) => { settled = true; m.ok ? resolve(m) : reject(new HttpError(400, m.error)); });
-    w.once('error', (e) => { if (!settled) { settled = true; reject(new HttpError(400, 'The file could not be read: ' + (e.message || e))); } });
-    w.once('exit', (code) => { if (!settled) reject(new HttpError(500, `Reading the file stopped unexpectedly (code ${code}). It may be too large for this server's memory.`)); });
-  });
+// Reads one uploaded Excel/CSV file and hands back clean rows (or the outlet report).
+function parseFile(buffer, name, kind) {
+  try {
+    const isCsv = /\.csv$/i.test(name);
+    // cellDates off: dates arrive as Excel serial numbers and are turned into the exact day, with no time-zone shift.
+    // raw for CSV: text is left as typed, so 10-11-2026 is never guessed to be an American date.
+    const wb = XLSX.read(buffer, { type: 'buffer', cellDates: false, dense: true, raw: isCsv });
+    if (kind === 'reference') return { reference: P.parseReference(wb) };
+    const parsed = P.parseWorkbook(wb, name);
+    return { rows: parsed.rows.map(P.stripDerived), meta: parsed.meta };
+  } catch (e) {
+    throw new HttpError(400, String((e && e.message) || e));
+  }
 }
-
-// One upload is read and saved at a time; the next waits its turn.
-let queue = Promise.resolve();
-const inTurn = (fn) => { const run = queue.then(fn, fn); queue = run.catch(() => {}); return run; };
 
 const validDate = (s) => {
   const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec(String(s || ''));
@@ -93,30 +109,14 @@ function splitByDate(rows, fileName, warnings) {
   return byDate;
 }
 
-function prune() { // keep the newest original files, delete older ones
-  try {
-    const keep = new Set(store.storedFiles().slice(0, KEEP_FILES));
-    for (const f of fs.readdirSync(store.FILES_DIR)) if (!keep.has(f)) fs.rm(path.join(store.FILES_DIR, f), { force: true }, () => {});
-  } catch (e) { console.error('Could not tidy the stored files:', e.message); }
-}
-
 async function uploadDaily(req) {
-  const f = await receive(req);
-  return inTurn(async () => {
-    try {
-      const parsed = await parseInWorker(f.file, f.name, 'daily');
-      if (!parsed.rows.length) throw new HttpError(400, 'The report sheet has no data rows.');
-      const warnings = (parsed.meta.warnings || []).slice();
-      const byDate = splitByDate(parsed.rows, f.name, warnings);
-      const saved = store.saveDaily({ byDate, fileName: f.name, storedAs: f.storedAs, size: f.size, warnings, user: req.user.username });
-      events.emit('daily', saved.dates);
-      prune();
-      return { ok: true, fileName: f.name, rowCount: saved.rowCount, dates: saved.dates, replaced: saved.replaced, warnings, uploadedAt: saved.uploadedAt };
-    } catch (e) {
-      fs.rm(f.file, { force: true }, () => {});
-      throw e;
-    }
-  });
+  const f = await collect(req);
+  const parsed = parseFile(f.buffer, f.name, 'daily');
+  if (!parsed.rows.length) throw new HttpError(400, 'The report sheet has no data rows.');
+  const warnings = (parsed.meta.warnings || []).slice();
+  const byDate = splitByDate(parsed.rows, f.name, warnings);
+  const saved = await store.saveDaily({ byDate, fileName: f.name, size: f.size, warnings, user: req.user.username });
+  return { ok: true, fileName: f.name, rowCount: saved.rowCount, dates: saved.dates, replaced: saved.replaced, warnings, uploadedAt: saved.uploadedAt };
 }
 
 // The outlet report holds sales per outlet per month. Months in the new file replace the same months already stored;
@@ -133,22 +133,12 @@ function mergeReference(old, fresh) {
 }
 
 async function uploadReference(req) {
-  const f = await receive(req);
-  return inTurn(async () => {
-    try {
-      const { reference } = await parseInWorker(f.file, f.name, 'reference');
-      if (!reference.stats.months.length) throw new HttpError(400, 'No dated rows with Achieved Total Crate were found.');
-      const current = store.getReference();
-      const row = store.saveReference({ fileName: f.name, data: mergeReference(current && current.data, reference), storedAs: f.storedAs, size: f.size, user: req.user.username });
-      events.emit('reference');
-      prune();
-      const pm = reference.stats.perMonth;
-      return { ok: true, fileName: f.name, months: reference.stats.months.map((m) => ({ month: m, outlets: pm[m].outlets, crates: pm[m].crates })), allMonths: row.months };
-    } catch (e) {
-      fs.rm(f.file, { force: true }, () => {});
-      throw e;
-    }
-  });
+  const f = await collect(req);
+  const { reference } = parseFile(f.buffer, f.name, 'reference');
+  if (!reference.stats.months.length) throw new HttpError(400, 'No dated rows with Achieved Total Crate were found.');
+  const row = await store.saveReference({ fileName: f.name, merge: (current) => mergeReference(current, reference), size: f.size, user: req.user.username });
+  const pm = reference.stats.perMonth;
+  return { ok: true, fileName: f.name, months: reference.stats.months.map((m) => ({ month: m, outlets: pm[m].outlets, crates: pm[m].crates })), allMonths: row.months };
 }
 
-module.exports = { uploadDaily, uploadReference, events, splitByDate, mergeReference, validDate, todayIST, parseInWorker };
+module.exports = { savePart, uploadDaily, uploadReference, dropStaleParts, splitByDate, mergeReference, validDate, todayIST, parseFile };

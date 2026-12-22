@@ -1,17 +1,22 @@
-/* End-to-end check: starts the real server on a throw-away data folder, uploads real Excel/CSV files built from the
+/* End-to-end check: starts the real server on a throw-away copy of the tables (schema "tva_test" in the same database —
+   the real data in "tva" is never touched), uploads real Excel/CSV files built from the
    bundled sample, and checks every part of the API — including that the server-side Trends totals equal what the
    page's own aggregation gives on the raw rows.   Run: npm test */
 'use strict';
 
 const assert = require('assert');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
+
+process.env.DB_SCHEMA = 'tva_test'; // before the database module loads
+const store = require('../server/db');
+const { ddl, TABLES } = require('../server/schema');
 const { XLSX, P, M } = require('../server/core');
 
 const ROOT = path.join(__dirname, '..');
-const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'tva-test-'));
+const CRON_SECRET = 'test-cron-secret-1234';
 const PORT = 41000 + Math.floor(Math.random() * 2000);
 const BASE = `http://127.0.0.1:${PORT}/api/`;
 const sample = JSON.parse(fs.readFileSync(path.join(__dirname, 'sample.json'), 'utf8'));
@@ -51,15 +56,23 @@ function client() {
   };
   return {
     get: (p, h) => call('GET', p, undefined, h), post: (p, b, h) => call('POST', p, b, h), put: (p, b) => call('PUT', p, b), patch: (p, b) => call('PATCH', p, b), del: (p) => call('DELETE', p),
-    upload: (p, name, buf) => call('POST', p, buf, { 'x-file-name': encodeURIComponent(name), 'content-type': 'application/octet-stream' }),
+    // the way the page uploads: the file in pieces, then one request that says "that was all of it"
+    upload: async (p, name, buf, partBytes) => {
+      const id = crypto.randomBytes(16).toString('hex'), size = partBytes || 3 * 1024 * 1024, parts = Math.max(1, Math.ceil(buf.length / size));
+      for (let n = 0; n < parts; n++) {
+        const r = await call('POST', 'uploads/parts', buf.subarray(n * size, (n + 1) * size), { 'x-upload-id': id, 'x-part': String(n), 'x-file-name': encodeURIComponent(name), 'content-type': 'application/octet-stream' });
+        if (r.status !== 200) return r;
+      }
+      return call('POST', p, { uploadId: id, fileName: name, parts });
+    },
   };
 }
 
 let server = null;
 function startServer() {
   return new Promise((resolve, reject) => {
-    server = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(ROOT, 'server', 'index.js')], {
-      env: Object.assign({}, process.env, { DATA_DIR: DATA, PORT: String(PORT), HOST: '127.0.0.1', ADMIN_USER: 'boss', ADMIN_PASSWORD: 'first-pass-1', SMTP_TEST: 'json', MAIL_TICK_MS: '400', GMAIL_USER: '', SMTP_HOST: '' }),
+    server = spawn(process.execPath, [path.join(ROOT, 'server', 'start.js')], {
+      env: Object.assign({}, process.env, { DB_SCHEMA: 'tva_test', PORT: String(PORT), HOST: '127.0.0.1', ADMIN_USER: 'boss', ADMIN_PASSWORD: 'first-pass-1', SMTP_TEST: 'json', CRON_SECRET, GMAIL_USER: '', SMTP_HOST: '' }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
@@ -81,6 +94,9 @@ let passed = 0;
 const step = async (name, fn) => { await fn(); passed++; console.log('  ok  ' + name); };
 
 (async () => {
+  if (store.S !== 'tva_test') throw new Error('The test must only ever use the tva_test schema.');
+  for (const t of TABLES) await store.pool.query(`DROP TABLE IF EXISTS tva_test.${t} CASCADE`); // start from empty test tables
+  await store.pool.query(ddl('tva_test'));
   await startServer();
   const admin = client(), anon = client();
   const dayRows = async (date) => { const r = await admin.get('board?date=' + date); assert.strictEqual(r.status, 200, 'board ' + date); return r.data.rows.map((a) => Object.fromEntries(r.data.cols.map((c, i) => [c, a[i]]))); };
@@ -144,8 +160,20 @@ const step = async (name, fn) => { await fn(); passed++; console.log('  ok  ' + 
     const other = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(other, XLSX.utils.aoa_to_sheet([['Name', 'Qty'], ['a', 1]]), 'S');
     assert.strictEqual((await admin.upload('uploads', 'other.xlsx', XLSX.write(other, { type: 'buffer', bookType: 'xlsx' }))).status, 400);
     assert.deepStrictEqual((await admin.get('dates')).data, before);
-    await sleep(200);
-    assert.strictEqual(fs.readdirSync(path.join(DATA, 'files')).filter((f) => /broken|other|notes/.test(f)).length, 0, 'failed uploads leave no file behind');
+    assert.strictEqual((await store.one('SELECT COUNT(*) AS n FROM tva_test.upload_parts')).n, 0, 'failed uploads leave nothing behind');
+  });
+  await step('a file sent in many small pieces is put back together exactly; a missing piece saves nothing', async () => {
+    const file = workbook([['10-10-2026', DAYS['10-10-2026']]]);
+    const up = await admin.upload('uploads', 'Target_Vs_Achived__today_10-10-2026.xlsx', file, 20000);
+    assert.strictEqual(up.status, 200, JSON.stringify(up.data)); assert.ok(file.length > 60000, 'the file really was split');
+    const got = await dayRows('10-10-2026');
+    assert.strictEqual(got.length, sample.rows.length);
+    got.forEach((r, i) => near(r, P.stripDerived(sample.rows[i]), `row ${i}`));
+    const id = 'ab'.repeat(16), head = { 'x-upload-id': id, 'x-file-name': 'gap.xlsx', 'content-type': 'application/octet-stream' };
+    await admin.post('uploads/parts', file.subarray(0, 20000), Object.assign({ 'x-part': '0' }, head));
+    await admin.post('uploads/parts', file.subarray(40000, 60000), Object.assign({ 'x-part': '2' }, head));
+    assert.strictEqual((await admin.post('uploads', { uploadId: id, fileName: 'gap.xlsx', parts: 3 })).status, 400);
+    assert.strictEqual((await store.one('SELECT COUNT(*) AS n FROM tva_test.upload_parts')).n, 0);
   });
   await step('the board answers "not changed" when the page already has the day', async () => {
     const first = await admin.get('board?date=10-10-2026');
@@ -248,11 +276,19 @@ const step = async (name, fn) => { await fn(); passed++; console.log('  ok  ' + 
     assert.strictEqual((await admin.post('mail/schedules', { name: 'x', send_time: '10:00', recipients: ['not-an-email'] })).status, 400);
     const s = (await admin.post('mail/schedules', { name: 'Morning', send_time: '10:00', report_day: 'today', recipients: ['A@example.com', 'a@example.com'], active: false })).data;
     assert.deepStrictEqual(s.recipients, ['a@example.com']);
-    await admin.patch('mail/schedules/' + s.id, { send_now: true });
-    let cur;
-    for (let i = 0; i < 40; i++) { await sleep(150); cur = (await admin.get('mail/schedules')).data[0]; if (!cur.send_now) break; }
-    assert.strictEqual(cur.send_now, false);
-    assert.match(cur.last_status, /^(Sent|Skipped — no data)/, cur.last_status); // the test data has no rows for today (IST), so "Skipped" is the expected answer
+    const now = (await admin.patch('mail/schedules/' + s.id, { send_now: true })).data; // sent before the answer comes back
+    assert.match(now.last_status, /^(Sent|Skipped — no data)/, now.last_status); // the test data has no rows for today (IST), so "Skipped" is the expected answer
+    assert.strictEqual((await admin.get('mail/schedules')).data[0].last_status, now.last_status);
+    // a schedule that is due is sent once by the daily job, however often the job runs
+    const due = (await admin.post('mail/schedules', { name: 'Due', send_time: '00:00', report_day: 'previous', recipients: ['b@example.com'] })).data;
+    await store.run('UPDATE tva_test.mail_schedules SET last_run_date = NULL WHERE id = $1', [due.id]);
+    assert.strictEqual((await anon.get('cron/daily')).status, 401);
+    assert.strictEqual((await anon.get('cron/daily', { authorization: 'Bearer wrong' })).status, 401);
+    const job = await anon.get('cron/daily', { authorization: 'Bearer ' + CRON_SECRET });
+    assert.strictEqual(job.status, 200, JSON.stringify(job.data));
+    assert.match((await admin.get('mail/schedules')).data.find((x) => x.id === due.id).last_status, /^(Sent|Skipped — no data)/);
+    assert.strictEqual((await anon.get('cron/daily', { authorization: 'Bearer ' + CRON_SECRET })).data.sent, 0, 'not sent a second time');
+    assert.strictEqual((await admin.del('mail/schedules/' + due.id)).status, 200);
     assert.strictEqual((await admin.put('settings/board_url', { value: 'ftp://nope' })).status, 400);
     await admin.put('settings/board_url', { value: 'https://board.example.com' });
     assert.strictEqual((await admin.get('settings/board_url')).data.value, 'https://board.example.com');
@@ -278,4 +314,4 @@ const step = async (name, fn) => { await fn(); passed++; console.log('  ok  ' + 
 
   console.log(`\n${passed} checks passed.`);
 })().catch((e) => { console.error('\nFAILED:', e); process.exitCode = 1; })
-  .finally(async () => { await stopServer(); await sleep(300); try { fs.rmSync(DATA, { recursive: true, force: true }); } catch (e) { /* Windows may still hold the db file */ } });
+  .finally(async () => { await stopServer(); await store.close().catch(() => {}); });

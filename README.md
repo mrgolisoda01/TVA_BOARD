@@ -1,44 +1,59 @@
 # Target vs Achieved Board
 
-The board as a full web app: a Node.js server with its own database, and the page split into proper files.
-
-## Start it
-
-Needs Node.js 22.13 or newer.
-
-```
-npm install
-npm start
-```
-
-Open http://localhost:3000. The first start prints the admin username and password (also saved in
-`data/FIRST-LOGIN.txt`). Sign in, change the password in **Settings > Logins & access**, delete that file.
-
-`npm test` starts a throw-away copy of the server and checks every feature end to end.
-
-## What changed from the single index.html
-
-| Before | Now |
-|---|---|
-| Excel read inside the browser tab (page froze) | The file is sent as-is with a progress %, and read on the server in a background thread |
-| Whole file saved as one huge JSON request; if it failed the data was only "on this device" | One row per outlet in a database, saved in a single all-or-nothing step. It is either saved for everyone or nothing changed |
-| Board showed only the newest upload, so earlier days disappeared | Every day is kept. Pick any day in the Date filter; uploading a day again replaces just that day |
-| Trends downloaded every raw row | Trends are totalled on the server; only the results travel |
-| PJP routes came from the one file on screen | PJP uses the latest status of every outlet over the last 45 days |
-| A new outlet report replaced the old one | Months are merged, so last month's burn basis stays |
-| Emails needed a separate Google Apps Script | The server sends them itself (see below) |
-| Sign-in token kept in the page | HttpOnly cookie, hashed passwords, 5 wrong tries pause a login for a minute |
+The board as a web app: the page, a small Node.js (Express) server for its requests, and a Supabase (Postgres)
+database. It is built to run on **Vercel**: nothing is kept on the server's disk or in its memory, so the data
+survives every restart and deploy.
 
 ## Where the data lives
 
-Everything is in the `data` folder: `tva.db` (the database) and `files/` (the last 120 original uploads, as a
-safety copy). **Back up this folder.** To move the board to another computer, copy the folder.
+Everything is in the Supabase project **tva_board**, in the schema `tva` (the old board's `public.tva_*` tables are
+left alone). One row per day in `tva.days` holds that day's visits, compressed. Supabase keeps the backups.
+
+## Putting it online (Vercel)
+
+1. Import this repository at vercel.com/new (or run `npx vercel` here). No build settings are needed — Vercel finds
+   the Express app in `index.js` and serves `public/` itself.
+2. In **Project > Settings > Environment Variables** add `DATABASE_URL` and `CRON_SECRET` (see `.env.example`), and
+   `GMAIL_USER` / `GMAIL_APP_PASSWORD` if email reports are wanted. Redeploy after changing them.
+3. `vercel.json` pins the function to Mumbai (next to the database) and sets the once-a-day job.
+
+Every push to `main` then deploys by itself.
+
+## Run it on this computer
+
+Needs Node.js 22 or newer and a `.env` file with `DATABASE_URL` (copy `.env.example`).
+
+```
+npm install
+npm run setup-db     # once: makes the tables and the first admin login (prints its password)
+npm start            # http://localhost:3000
+```
+
+`npm test` runs every feature end to end against a throw-away copy of the tables (schema `tva_test`).
+
+## What is different from the version that ran on a server with a disk
+
+| Before | Now |
+|---|---|
+| SQLite file and uploaded files in a `data` folder | Supabase Postgres; no files on the server |
+| The whole Excel file sent in one request (up to 150 MB) | Sent in 3 MB pieces, read and saved when the last piece is in (up to 40 MB). Still all-or-nothing |
+| A copy of the last 120 original files kept | Originals are not kept — only the rows read from them |
+| Schedules checked every 30 seconds by an always-on server | Checked while someone has the board open, and once a day by Vercel (see below) |
+| "Send now" queued for the next check | "Send now" sends straight away |
 
 ## Email reports (optional)
 
-Copy `.env.example` to `.env`, set `GMAIL_USER` and `GMAIL_APP_PASSWORD` (or the `SMTP_*` lines), restart.
-Schedules are managed in **Settings > Mail automation**; times are Indian Standard Time.
-The server must be running at the send time (a schedule still goes out up to 30 minutes late).
+Set `GMAIL_USER` and `GMAIL_APP_PASSWORD` (or the `SMTP_*` settings). Schedules are managed in
+**Settings > Mail automation**; times are Indian Standard Time.
+
+Vercel has no always-running server, so a schedule goes out the first time one of these happens at or after its time:
+
+- someone signed in is using the board (checked about once a minute), or
+- the once-a-day job in `vercel.json` runs (`30 15 * * *` UTC = between 9 and 10 pm IST).
+
+Each schedule is sent at most once a day. For exact times with nobody on the board, either move to Vercel Pro and
+change the job's schedule to every few minutes (e.g. `*/5 * * * *`), or point any free scheduler at
+`GET /api/cron/daily` with the header `Authorization: Bearer <CRON_SECRET>`.
 
 ## Bringing over the old board's history (optional, once)
 
@@ -46,22 +61,17 @@ The server must be running at the send time (a schedule still goes out up to 30 
 $env:OLD_USER="admin"; $env:OLD_PASS="old board password"; npm run import-old
 ```
 
-Copies every saved day, PJP plans, schedules (paused) and the outlet report from the old Supabase board.
-Logins are not copied. This script has not been run against the live old database yet — check the result.
-
-## Putting it online
-
-Any host that runs Node and has a **persistent disk** works (a VPS, Render with a Disk, Railway with a Volume).
-Set `DATA_DIR` to the disk's folder and `ADMIN_PASSWORD` for the first login. Without a persistent disk the
-database is erased on every restart or deploy — a free Render web service has no disk, so do not use one for this.
+Copies every saved day, PJP plans, schedules (paused) and the outlet report from the old single-page board.
+Logins are not copied. This script has not been run against the live old data yet — check the result.
 
 ## Layout
 
 ```
-server/   index.js (routes)  db.js (database)  auth.js (logins)  ingest.js + parse-worker.js (uploads)
-          trends.js (trends, PJP roster)  mailer.js (email reports)  core.js (loads the shared logic)
-public/   index.html  css/app.css  js/parse.js  metrics.js  charts.js  table.js  app.js
-scripts/  import-from-supabase.js
+index.js  Vercel's entry (hands over server/app.js)        vercel.json  region, daily job, security headers
+server/   app.js (routes)  start.js (local run)  db.js (database)  schema.js (tables)  auth.js (logins)
+          ingest.js (uploads)  trends.js (trends, PJP roster)  mailer.js (email reports)  core.js (shared logic)
+public/   index.html  css/app.css  js/parse.js  metrics.js  charts.js  table.js  app.js  vendor/ (xlsx, chart.js)
+scripts/  setup-db.js  import-from-supabase.js  copy-vendor.js
 test/     smoke.js  sample.json
 ```
 

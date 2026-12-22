@@ -69,15 +69,18 @@
     return text ? JSON.parse(text) : null;
   }
   // Sends a file as-is (no reading in the browser, so the page never freezes) and reports how far the upload is.
-  function uploadFile(path, file, onProgress) {
+  // It travels in pieces small enough for one request each; the server reads and saves it once the last piece is in.
+  const PART_BYTES = 3 * 1024 * 1024;
+  function sendPart(id, n, blob, name, onSent) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/' + path);
+      xhr.open('POST', '/api/uploads/parts');
       xhr.setRequestHeader('x-requested-with', 'tva');
-      xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
+      xhr.setRequestHeader('x-upload-id', id);
+      xhr.setRequestHeader('x-part', String(n));
+      xhr.setRequestHeader('x-file-name', encodeURIComponent(name));
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-      xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
-      xhr.upload.onload = () => { if (onProgress) onProgress(1); };
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) onSent(e.loaded); };
       xhr.onload = () => {
         let j = null;
         try { j = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
@@ -86,8 +89,18 @@
         reject(new Error((j && j.error) || `${xhr.status} ${xhr.statusText}`.trim()));
       };
       xhr.onerror = () => reject(new Error('the connection dropped during the upload'));
-      xhr.send(file);
+      xhr.send(blob);
     });
+  }
+  async function uploadFile(path, file, onProgress) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const parts = Math.max(1, Math.ceil(file.size / PART_BYTES));
+    for (let n = 0; n < parts; n++) {
+      const from = n * PART_BYTES;
+      await sendPart(id, n, file.slice(from, from + PART_BYTES), file.name, (sent) => { if (onProgress && file.size) onProgress(Math.min(0.99, (from + sent) / file.size)); });
+    }
+    if (onProgress) onProgress(1);
+    return api(path, { method: 'POST', body: { uploadId: id, fileName: file.name, parts } });
   }
   const toObjects = (cols, rows) => rows.map((arr) => { const o = {}; for (let i = 0; i < cols.length; i++) o[cols[i]] = arr[i]; return o; });
 
@@ -482,9 +495,9 @@
   async function loadSenderStatus() {
     try {
       const s = await api('mail/status');
-      $('senderState').innerHTML = s.configured ? '<span class="tag tag-good">Running</span>' : '<span class="tag tag-warn">Not set up</span>';
+      $('senderState').innerHTML = s.configured ? '<span class="tag tag-good">Ready</span>' : '<span class="tag tag-warn">Not set up</span>';
       $('senderDetail').textContent = s.configured
-        ? `Sends from ${s.account} · schedules are checked every 30 seconds` + (s.lastError ? ` · last problem: ${s.lastError}` : '')
+        ? `Sends from ${s.account} · a schedule goes out at its time while the board is open somewhere, otherwise with the once-a-day check (around 9 pm)` + (s.lastError ? ` · last problem: ${s.lastError}` : '')
         : 'Email sending is not set up on the server yet — follow the steps below.';
       $('senderQuota').textContent = M.fmt.int(s.sentToday || 0);
       $('senderSteps').hidden = !!s.configured;
@@ -596,11 +609,12 @@
       if (act === 'toggle') { await api(`mail/schedules/${s.id}`, { method: 'PATCH', body: { active: !s.active } }); toast(s.active ? `Paused "${s.name}".` : `Resumed "${s.name}".`); }
       if (act === 'sendNow') {
         if (!s.recipients || !s.recipients.length) { toast('Add at least one recipient first.', true); return; }
-        await api(`mail/schedules/${s.id}`, { method: 'PATCH', body: { send_now: true } });
-        const fresh = /Running/.test($('senderState').textContent);
-        if (!fresh) toast('Queued — but the sender is not running right now, so nothing will go out until it is.', true);
-        else if (!s.active) toast(`Queued — "${s.name}" goes out within a minute. But this schedule is PAUSED: it will not run daily at ${fmtTime(s.send_time)} until you press Resume.`, false, true);
-        else toast(`Queued — "${s.name}" goes out within a minute.`);
+        progress(`Sending "${s.name}"…`);
+        const done = await api(`mail/schedules/${s.id}`, { method: 'PATCH', body: { send_now: true } });
+        const result = (done && done.last_status) || 'Not sent';
+        if (!/^sent/i.test(result)) toast(`"${s.name}": ${result}`, true);
+        else if (!s.active) toast(`"${s.name}": ${result}. But this schedule is PAUSED: it will not run daily at ${fmtTime(s.send_time)} until you press Resume.`, false, true);
+        else toast(`"${s.name}": ${result}.`);
       }
       await loadSchedules();
     } catch (err) {
