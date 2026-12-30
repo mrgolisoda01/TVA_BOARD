@@ -173,19 +173,26 @@ async function compare(body) {
   };
 }
 
-// ---- PJP roster: the latest row of every outlet per employee and route, over the recent weeks ----
+// ---- PJP roster: every employee's routes over the recent weeks, each as it was in its newest daily report ----
 let rosterCache = null;
 async function roster() {
   const { newest, version } = await store.daysVersion();
   if (rosterCache && rosterCache.version === version) return rosterCache;
-  const latest = new Map();
+  // Each employee + route keeps only the outlets of the newest day it was reported on, so the counts are the same
+  // as the board shows for that day. Outlets that were on the route in an older report are not added on top.
+  const beats = new Map();
   if (newest) {
     const cutoff = store.dateKey(str(parse(store.keyToDate(newest)) - ROSTER_DAYS * DAY_MS));
-    for (const r of await store.visitsSince(cutoff)) { // oldest first, so a later day overwrites an earlier one
-      latest.set(`${r.employee}|${r.route}|${r.outletId || `${String(r.outlet).toLowerCase()}|${r.routeCode}`}`, r);
+    for (const r of await store.visitsSince(cutoff)) { // oldest day first, so a newer day replaces an older one
+      const key = `${r.employee}|${r.route}`;
+      let b = beats.get(key);
+      if (!b || b.date !== r.date) beats.set(key, b = { date: r.date, outlets: new Map() });
+      b.outlets.set(r.outletId || `${String(r.outlet).toLowerCase()}|${r.routeCode}`, r);
     }
   }
-  rosterCache = { version, cols: ROSTER_COLS, rows: [...latest.values()].map((r) => ROSTER_COLS.map((c) => r[c])) };
+  const rows = [];
+  for (const b of beats.values()) for (const r of b.outlets.values()) rows.push(ROSTER_COLS.map((c) => r[c]));
+  rosterCache = { version, cols: ROSTER_COLS, rows };
   return rosterCache;
 }
 

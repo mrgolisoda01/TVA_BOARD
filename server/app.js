@@ -118,7 +118,7 @@ api.post('/reference', auth.requireAdmin, wrap(async (req, res) => res.json(awai
 api.post('/trends', auth.requireUser, wrap(async (req, res) => res.json(await trends.compare(req.body || {}))));
 api.get('/roster', auth.requireUser, wrap(async (req, res) => {
   const r = await trends.roster();
-  if (cached(req, res, `"roster-${r.version}"`)) return;
+  if (cached(req, res, `"roster2-${r.version}"`)) return;
   res.json({ cols: r.cols, rows: r.rows });
 }));
 

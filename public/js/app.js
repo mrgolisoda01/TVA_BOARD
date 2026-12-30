@@ -763,8 +763,8 @@
   const pjpRoleRank = (role) => ({ BDE: 0, BDM: 1, SH: 2 }[role] !== undefined ? { BDE: 0, BDM: 1, SH: 2 }[role] : 3);
   const pjpRoleName = (role) => ({ BDE: 'BDE', BDM: 'BDM', SH: 'State head', LTE: 'LTE', NSM: 'NSM' }[role] || role || 'Other');
 
-  // The PJP reads its people, routes and outlet counts from the roster: the latest status of every outlet over the
-  // recent weeks of daily reports (not just the one day on the board), so every route shows up.
+  // The PJP reads its people, routes and outlet counts from the roster: every route over the recent weeks of daily
+  // reports (not just the one day on the board), each as it was in the newest report it appears in.
   const pjpRows = () => (state.roster && state.roster.length ? state.roster : (state.data ? state.data.rows : []));
   let rosterPromise = null;
   // Loads the roster once; resolves to true when it was (re)loaded by this call.
@@ -802,12 +802,15 @@
     return list;
   }
   function pjpRoutesForUncached(code) {
+    // Each route counts only the outlets of the newest day this person was reported on it — the same numbers the
+    // board shows for that day. Outlets from an older report of the route are not added on top.
+    const mine = pjpRows().filter((r) => pjpSplitPeople(r.employee).includes(code));
+    const newest = new Map();
+    mine.forEach((r) => { const k = P.dateKey(r.date); if (k > (newest.get(r.route) || 0)) newest.set(r.route, k); });
     const latest = new Map();
-    pjpRows().forEach((r) => {
-      if (!pjpSplitPeople(r.employee).includes(code)) return;
-      const key = `${r.route}|${r.outletId || `${String(r.outlet).toLowerCase()}|${r.routeCode}`}`;
-      const prev = latest.get(key);
-      if (!prev || P.dateKey(r.date) >= P.dateKey(prev.date)) latest.set(key, r);
+    mine.forEach((r) => {
+      if (P.dateKey(r.date) !== newest.get(r.route)) return;
+      latest.set(`${r.route}|${r.outletId || `${String(r.outlet).toLowerCase()}|${r.routeCode}`}`, r);
     });
     const routes = new Map();
     latest.forEach((r) => {
@@ -987,7 +990,7 @@
     subBits.push(`${routes.length} route${routes.length === 1 ? '' : 's'} · ${routes.reduce((a, r) => a + r.total, 0)} outlets in the daily report`);
     if (pjp.fileName) subBits.push(`imported from ${pjp.fileName}`);
     $('pjpSub').textContent = pjp.loading ? 'Loading the saved plan…' : subBits.join(' · ');
-    $('pjpMeta').textContent = pjpRows().length ? 'Counts are the latest status of every outlet in the daily reports of the last 45 days.' : 'Upload a daily report first — the counts come from it.';
+    $('pjpMeta').textContent = pjpRows().length ? 'Each route is counted from the latest daily report it appears in (last 45 days) — the same numbers as the board for that day.' : 'Upload a daily report first — the counts come from it.';
     pjpRenderSaveState();
 
     // totals
